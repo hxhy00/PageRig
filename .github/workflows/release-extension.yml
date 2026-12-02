@@ -21,7 +21,7 @@ jobs:
         run: |
           mkdir -p dist
           cd extension
-          zip -r "../dist/browser-bridge-${GITHUB_REF_NAME}.zip" . \
+          zip -r "../dist/pagerig-${GITHUB_REF_NAME}.zip" . \
             --exclude '.DS_Store' \
             --exclude '__MACOSX/*'
 
