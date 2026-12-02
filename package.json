@@ -1,0 +1,21 @@
+{
+  "name": "pagerig",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local bridge that lets an agent read and drive the user's already-logged-in Chrome.",
+  "bin": {
+    "bb": "./cli.mjs"
+  },
+  "scripts": {
+    "daemon": "node daemon/server.mjs",
+    "mcp": "node mcp-server.mjs",
+    "bb": "node cli.mjs",
+    "test": "node test/e2e.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ws": "^8.18.3",
+    "zod": "^4.6.7"
+  }
+}

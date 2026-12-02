@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        width: 260px;
+        margin: 0;
+        padding: 12px;
+        font: 13px/1.6 -apple-system, "PingFang SC", system-ui, sans-serif;
+        color: #171717;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 14px;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        padding: 2px 0;
+        color: #52525b;
+      }
+      .row b {
+        color: #171717;
+        font-weight: 500;
+      }
+      button {
+        margin-top: 10px;
+        width: 100%;
+        padding: 6px;
+        border: 1px solid rgba(23, 23, 23, 0.15);
+        border-radius: 8px;
+        background: #f7f7f8;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>PageRig</h1>
+    <div class="row"><span>daemon</span><b id="connected">--</b></div>
+    <div class="row"><span>绑定标签页</span><b id="tab">--</b></div>
+    <div class="row"><span>网络记录</span><b id="net">--</b></div>
+    <div class="row"><span>console</span><b id="con">--</b></div>
+    <button id="refresh">刷新</button>
+    <script src="popup.js"></script>
+  </body>
+</html>
