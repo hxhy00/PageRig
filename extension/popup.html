@@ -3,59 +3,214 @@
   <head>
     <meta charset="utf-8" />
     <style>
-      body {
-        width: 260px;
-        margin: 0;
-        padding: 12px;
-        font: 13px/1.6 -apple-system, "PingFang SC", system-ui, sans-serif;
-        color: #171717;
+      :root {
+        --ink: #18181b;
+        --muted: #71717a;
+        --faint: #a1a1aa;
+        --line: rgba(24, 24, 27, 0.09);
+        --ok: #16a34a;
+        --idle: #a1a1aa;
       }
-      h1 {
-        margin: 0 0 8px;
-        font-size: 14px;
-      }
-      .row {
-        display: flex;
-        justify-content: space-between;
-        padding: 2px 0;
-        color: #52525b;
-      }
-      .row b {
-        color: #171717;
-        font-weight: 500;
-        overflow-wrap: anywhere;
-      }
-      input {
-        width: 100%;
+      * {
         box-sizing: border-box;
-        padding: 5px 6px;
-        border: 1px solid rgba(23, 23, 23, 0.15);
-        border-radius: 6px;
-        font: inherit;
       }
-      button {
-        margin-top: 10px;
+      body {
+        width: 300px;
+        margin: 0;
+        padding: 16px 16px 14px;
+        font: 13px/1.5 -apple-system, "PingFang SC", system-ui, sans-serif;
+        color: var(--ink);
+        background: #fff;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 18px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: -0.01em;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--idle);
+        transition: background 0.2s;
+      }
+      body[data-ready="1"] .dot {
+        background: var(--ok);
+      }
+      .state {
+        font-size: 12px;
+        color: var(--faint);
+      }
+      .label {
+        margin: 0 0 8px;
+        font-size: 11px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
+        color: var(--faint);
+        text-transform: uppercase;
+      }
+      .card {
+        padding: 12px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: #fafafa;
+      }
+      .card-title {
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.4;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .card-host {
+        margin-top: 2px;
+        font-size: 12px;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .card-empty .card-title {
+        color: var(--faint);
+        font-weight: 400;
+      }
+      .primary {
         width: 100%;
-        padding: 6px;
-        border: 1px solid rgba(23, 23, 23, 0.15);
-        border-radius: 8px;
-        background: #f7f7f8;
+        margin-top: 12px;
+        padding: 9px 12px;
+        border: 0;
+        border-radius: 10px;
+        background: var(--ink);
+        color: #fff;
+        font: inherit;
+        font-weight: 500;
         cursor: pointer;
+        transition: opacity 0.15s;
+      }
+      .primary:hover {
+        opacity: 0.88;
+      }
+      .primary:disabled {
+        background: #e4e4e7;
+        color: var(--muted);
+        cursor: default;
+      }
+      .activity {
+        margin-top: 14px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .activity span + span::before {
+        content: "·";
+        margin: 0 6px;
+        color: var(--faint);
+      }
+      details {
+        margin-top: 16px;
+        padding-top: 12px;
+        border-top: 1px solid var(--line);
+      }
+      summary {
+        font-size: 12px;
+        color: var(--muted);
+        cursor: pointer;
+        list-style: none;
+        user-select: none;
+      }
+      summary::-webkit-details-marker {
+        display: none;
+      }
+      summary::before {
+        content: "▸";
+        display: inline-block;
+        width: 14px;
+        transition: transform 0.15s;
+      }
+      details[open] summary::before {
+        transform: rotate(90deg);
+      }
+      .field {
+        margin-top: 10px;
+      }
+      .field input {
+        width: 100%;
+        padding: 7px 9px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #fafafa;
+        font: inherit;
+        font-size: 12px;
+      }
+      .field input:focus {
+        outline: 2px solid rgba(24, 24, 27, 0.14);
+        outline-offset: -1px;
+      }
+      .secondary {
+        width: 100%;
+        margin-top: 8px;
+        padding: 7px 12px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: #fff;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .secondary:hover {
+        background: #fafafa;
+      }
+      .hint {
+        margin-top: 8px;
+        font-size: 11px;
+        line-height: 1.5;
+        color: var(--faint);
+      }
+      .error {
+        margin-top: 8px;
+        font-size: 11px;
+        color: #dc2626;
+      }
+      .error:empty {
+        display: none;
       }
     </style>
   </head>
   <body>
-    <h1>PageRig</h1>
-    <div class="row"><span>daemon</span><b id="connected">--</b></div>
-    <div class="row"><span>绑定标签页</span><b id="tab">--</b></div>
-    <div class="row"><span>网络记录</span><b id="net">--</b></div>
-    <div class="row"><span>console</span><b id="con">--</b></div>
-    <label for="daemon-url">daemon 地址</label>
-    <input id="daemon-url" spellcheck="false" placeholder="127.0.0.1:17321 或 ws://127.0.0.1:17321/ext" />
-    <button id="save-daemon">保存并重连</button>
-    <button id="bind-active">绑定当前标签页</button>
-    <div class="row"><span>页面</span><b id="bound-url">--</b></div>
-    <button id="refresh">刷新</button>
+    <header>
+      <div class="brand"><span class="dot"></span>PageRig</div>
+      <span class="state" id="state">正在连接…</span>
+    </header>
+
+    <p class="label">已连接页面</p>
+    <div class="card card-empty" id="page-card">
+      <div class="card-title" id="page-title">尚未连接页面</div>
+      <div class="card-host" id="page-host">点击下方按钮连接当前页面</div>
+    </div>
+
+    <button class="primary" id="bind-active">连接这个页面</button>
+
+    <div class="activity" id="activity"></div>
+
+    <details>
+      <summary>高级设置</summary>
+      <div class="field">
+        <input id="daemon-url" spellcheck="false" autocomplete="off" placeholder="127.0.0.1:17321" />
+      </div>
+      <button class="secondary" id="save-daemon">保存并重新连接</button>
+      <p class="hint">本地服务地址，通常无需修改。只有在你自行指定端口时才需要调整。</p>
+      <p class="error" id="error"></p>
+    </details>
+
     <script src="popup.js"></script>
   </body>
 </html>

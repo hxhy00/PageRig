@@ -219,7 +219,7 @@ async function main() {
           'bb <command>',
           '  daemon [start|stop|restart|status]',
           '  health | status | tabs [list|new|select|close]',
-          '  open <url> | bind [tabId] | reload',
+          '  open <url> | bind [tabId] | reload   （reload 重载扩展，改完 extension/ 免手动刷新）',
           '  cookies [--domain .goofish.com] [--url <url>]',
           '  snapshot [--max N] [--tab ID]',
           '  eval "<code>"',
