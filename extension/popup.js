@@ -1,12 +1,6 @@
 const daemonInput = document.getElementById('daemon-url');
 let daemonLoaded = false;
-
-function displayAddr(url) {
-  // Show "host:port": the ws:// scheme and /ext path are implementation detail.
-  return String(url || '')
-    .replace(/^wss?:\/\//, '')
-    .replace(/\/ext\/?$/, '');
-}
+let pinned = false;
 
 function hostOf(url) {
   if (!url) return '';
@@ -17,34 +11,52 @@ function hostOf(url) {
   }
 }
 
-function render(status, activeTabId) {
+function displayAddr(url) {
+  // Show "host:port": the ws:// scheme and /ext path are implementation detail.
+  return String(url || '')
+    .replace(/^wss?:\/\//, '')
+    .replace(/\/ext\/?$/, '');
+}
+
+function setCard(tab) {
+  const title = tab?.title || '';
+  const url = tab?.url || '';
+  const card = document.getElementById('page-card');
+  card.classList.toggle('card-empty', !title && !url);
+  document.getElementById('page-title').textContent = title || (url ? hostOf(url) : '没有可用的标签页');
+  document.getElementById('page-host').textContent = url ? hostOf(url) : '在浏览器里打开任意页面即可';
+}
+
+async function render(status, activeTab) {
   const connected = Boolean(status?.connected);
-  document.body.dataset.ready = connected ? '1' : '0';
+  const ready = document.body;
+  ready.dataset.ready = connected ? '1' : '0';
   document.getElementById('state').textContent = connected ? '已就绪' : '未连接';
 
-  const title = status?.boundTitle || '';
-  const url = status?.boundUrl || '';
-  const pageCard = document.getElementById('page-card');
-  pageCard.classList.toggle('card-empty', !title && !url);
-  document.getElementById('page-title').textContent = title || (url ? hostOf(url) : '尚未连接页面');
-  document.getElementById('page-host').textContent = url ? hostOf(url) : '在任意标签页打开扩展即可连接';
-
   const boundId = status?.boundTabId || null;
-  const sameTab = Boolean(boundId && activeTabId && boundId === activeTabId);
-  const bind = document.getElementById('bind-active');
-  bind.textContent = sameTab ? '已连接此页面' : boundId ? '切换到当前页面' : '连接这个页面';
-  bind.disabled = !connected || sameTab;
+  pinned = Boolean(boundId);
+  let shown = activeTab;
+  if (boundId) {
+    shown = (await chrome.tabs.get(boundId).catch(() => null)) || activeTab;
+  }
 
-  const activity = document.getElementById('activity');
+  document.getElementById('page-label').textContent = boundId ? '默认目标' : '当前标签页';
+  document.getElementById('page-badge').textContent = boundId ? '已固定' : '';
+  setCard(shown);
+
+  const pin = document.getElementById('pin');
+  pin.textContent = boundId ? '取消固定' : '固定为默认页面';
+  pin.disabled = !connected;
+
+  const hint = document.getElementById('hint');
   if (!connected) {
-    activity.textContent = '本地服务未连接，页面记录暂不可用';
-  } else if (!boundId) {
-    activity.textContent = '连接页面后即可记录它的请求与控制台输出';
+    document.getElementById('page-title').textContent = '本地服务未连接';
+    document.getElementById('page-host').textContent = '启动 PageRig 后会自动恢复';
+    hint.textContent = '启动本地服务后，这里会显示可操作的标签页。';
   } else {
-    const parts = [];
-    if (typeof status.net === 'number') parts.push(`已记录 ${status.net} 个请求`);
-    if (typeof status.console === 'number') parts.push(`${status.console} 条控制台消息`);
-    activity.innerHTML = parts.map((t) => `<span>${t}</span>`).join('');
+    hint.textContent = boundId
+      ? '已固定：不带 --tab 的命令都作用于这个页面；其它页面仍可用 --tab 直接操作。'
+      : '命令默认作用于这个标签页；其它标签页用 --tab 指定即可，无需切换。';
   }
 
   // Fill the field once only: a 2s refresh must not overwrite what is being typed.
@@ -57,15 +69,17 @@ function render(status, activeTabId) {
 async function refresh() {
   const [status, tabs] = await Promise.all([
     chrome.runtime.sendMessage({ type: 'BB_GET_STATUS' }).catch(() => null),
-    chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []),
+    chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []),
   ]);
-  render(status, tabs?.[0]?.id ?? null);
+  await render(status, tabs?.[0] || null);
 }
 
-document.getElementById('bind-active').addEventListener('click', async () => {
-  const button = document.getElementById('bind-active');
-  button.disabled = true;
-  await chrome.runtime.sendMessage({ type: 'BB_BIND_ACTIVE' }).catch(() => null);
+document.getElementById('pin').addEventListener('click', async () => {
+  const pin = document.getElementById('pin');
+  pin.disabled = true;
+  await chrome.runtime
+    .sendMessage(pinned ? { type: 'BB_BIND_ACTIVE', clear: true } : { type: 'BB_BIND_ACTIVE' })
+    .catch(() => null);
   await refresh();
 });
 

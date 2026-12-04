@@ -566,6 +566,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg?.type === 'BB_BIND_ACTIVE') {
+    if (msg.clear) {
+      boundTabId = null;
+      sendResponse({ ok: true, tabId: null });
+      return false;
+    }
     chrome.tabs
       .query({ active: true, lastFocusedWindow: true })
       .then(([tab]) => {
