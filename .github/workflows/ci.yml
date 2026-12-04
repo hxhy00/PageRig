@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Syntax checks
+        run: |
+          set -eu
+          for file in cli.mjs mcp-server.mjs daemon/server.mjs lib/client.mjs test/e2e.mjs; do
+            node --check "$file"
+          done
+          for file in extension/*.js; do
+            node --check "$file"
+          done
+
+      - name: Validate manifest
+        run: node -e 'JSON.parse(require("fs").readFileSync("extension/manifest.json", "utf8"))'
+
+      # Chrome 137+ dropped --load-extension, so the e2e test needs Chrome for
+      # Testing rather than the runner's bundled Chrome.
+      - name: Install Chrome for Testing
+        run: npx --yes @puppeteer/browsers install chrome@stable --path "$HOME/cft"
+
+      - name: End-to-end test
+        env:
+          BB_NO_SANDBOX: '1'
+        run: |
+          export CHROME_PATH="$(find "$HOME/cft" -type f -name chrome -perm -u+x | head -n 1)"
+          echo "CHROME_PATH=$CHROME_PATH"
+          npm test

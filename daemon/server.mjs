@@ -10,7 +10,9 @@
  */
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { unlinkSync, writeFileSync } from 'node:fs';
 import { WebSocketServer } from 'ws';
+import { pidFile } from '../lib/daemonctl.mjs';
 
 const HOST = process.env.BB_HOST || '127.0.0.1';
 const PORT = Number(process.env.BB_PORT || 17321);
@@ -22,11 +24,23 @@ const COMMAND_TIMEOUT_MS = Number(process.env.BB_TIMEOUT || 120000);
 const WAIT_FOR_EXTENSION_MS = Number(process.env.BB_WAIT_EXT || 35000);
 const MAX_BODY_BYTES = 1024 * 1024;
 const VERSION = '0.1.0';
+// Autostarted daemons exit once nothing needs them: no extension connection,
+// no in-flight command. 0 disables the timer (useful for debugging).
+const IDLE_EXIT_MS = Number(process.env.BB_IDLE_EXIT_MS ?? 900000);
+const PID_FILE = pidFile(PORT);
+
 
 /** @type {import('ws').WebSocket | null} */
 let extSocket = null;
 let extVersion = null;
+let everConnected = false;
+const startedAt = Date.now();
 const pending = new Map();
+let lastActivity = Date.now();
+
+function touch() {
+  lastActivity = Date.now();
+}
 
 function json(res, status, body) {
   const text = JSON.stringify(body);
@@ -87,6 +101,9 @@ function dispatch(command) {
 
 function waitForExtension(timeoutMs) {
   if (extSocket && extSocket.readyState === 1) return Promise.resolve();
+  // A fresh daemon with no extension yet should fail fast. Once we know the
+  // extension exists, wait for its MV3 worker to wake up and reconnect.
+  if (!everConnected && timeoutMs > 1500) timeoutMs = 1500;
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const timer = setInterval(() => {
@@ -99,6 +116,9 @@ function waitForExtension(timeoutMs) {
         clearInterval(timer);
         const err = new Error('extension_not_connected');
         err.code = 'EXTENSION_DISCONNECTED';
+        err.hint = everConnected
+          ? '扩展 Service Worker 正在重连。'
+          : 'Chrome 未加载 PageRig 扩展。';
         reject(err);
       }
     }, 300);
@@ -106,8 +126,14 @@ function waitForExtension(timeoutMs) {
 }
 
 async function handleCommand(req, res) {
+  touch();
   if (req.headers['x-bridge'] !== '1') {
     json(res, 403, { ok: false, error: 'missing_x_bridge_header' });
+    return;
+  }
+  const expectedToken = process.env.BB_TOKEN;
+  if (expectedToken && req.headers['x-bridge-token'] !== expectedToken) {
+    json(res, 401, { ok: false, error: 'bad_token' });
     return;
   }
   let command;
@@ -141,12 +167,28 @@ async function handleCommand(req, res) {
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/shutdown') {
+    if (req.headers['x-bridge'] !== '1') {
+      json(res, 403, { ok: false, error: 'missing_x_bridge_header' });
+      return;
+    }
+    json(res, 200, { ok: true, stopping: true });
+    setTimeout(() => shutdown(), 50);
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/health') {
     json(res, 200, {
       ok: true,
       daemon: VERSION,
       extension: Boolean(extSocket && extSocket.readyState === 1),
       extensionVersion: extVersion,
+      everConnected,
+      uptimeMs: Date.now() - startedAt,
       pending: pending.size,
     });
     return;
@@ -175,7 +217,9 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 wss.on('connection', (ws) => {
+  touch();
   extSocket = ws;
+  everConnected = true;
   ws.lastSeen = Date.now();
   console.log('[daemon] extension connected');
   ws.on('message', (raw) => {
@@ -237,12 +281,47 @@ const keepalive = setInterval(() => {
   extSocket.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
 }, 20000);
 
+server.on('error', (error) => {
+  if (error.code === 'EADDRINUSE') {
+    // Another daemon already serves this port; exit quietly so an autostart
+    // race does not print a stack trace or kill the working instance.
+    console.error(`[daemon] port ${PORT} already in use, exiting`);
+    process.exit(0);
+  }
+  console.error('[daemon] server error', error);
+  process.exit(1);
+});
+
 server.listen(PORT, HOST, () => {
   console.log(`[daemon] listening on http://${HOST}:${PORT}`);
+  try {
+    writeFileSync(PID_FILE, String(process.pid));
+  } catch {}
 });
+
+// Idle reaper: an autostarted daemon should not outlive its usefulness.
+const idleTimer = setInterval(() => {
+  if (IDLE_EXIT_MS <= 0) return;
+  if (extSocket && extSocket.readyState === 1) {
+    lastActivity = Date.now();
+    return;
+  }
+  if (pending.size > 0) {
+    lastActivity = Date.now();
+    return;
+  }
+  if (Date.now() - lastActivity > IDLE_EXIT_MS) {
+    console.log(`[daemon] idle for ${Math.round(IDLE_EXIT_MS / 1000)}s, exiting`);
+    shutdown();
+  }
+}, 30000);
+idleTimer.unref?.();
 
 function shutdown() {
   clearInterval(keepalive);
+  try {
+    unlinkSync(PID_FILE);
+  } catch {}
   for (const [, entry] of pending) {
     const err = new Error('daemon_shutdown');
     err.code = 'EXTENSION_DISCONNECTED';

@@ -10,7 +10,7 @@
  *    immediately so the "debugging this browser" infobar does not stay up)
  */
 
-const DAEMON_URL = 'ws://127.0.0.1:17321/ext';
+const DEFAULT_DAEMON_URL = 'ws://127.0.0.1:17321/ext';
 const MAX_NET_ENTRIES = 300;
 const NET_BYTE_BUDGET = 8 * 1024 * 1024;
 const MAX_CON_ENTRIES = 500;
@@ -36,6 +36,7 @@ const RESP_HEADER_ALLOW = new Set(['content-type', 'content-length', 'location',
 let ws = null;
 let connectTimer = null;
 let reconnectDelay = 2000;
+let daemonUrl = DEFAULT_DAEMON_URL;
 let boundTabId = null;
 
 let rev = 0;
@@ -44,6 +45,14 @@ const consoleEntries = [];
 const pendingRequests = new Map();
 let saveTimer = null;
 let stateReady = loadState();
+const configReady = (async () => {
+  try {
+    const data = await chrome.storage.local.get('bbDaemonUrl');
+    if (typeof data?.bbDaemonUrl === 'string' && /^wss?:\/\//.test(data.bbDaemonUrl)) {
+      daemonUrl = data.bbDaemonUrl;
+    }
+  } catch {}
+})();
 
 // Any top-level throw would stop the script before connect(), leaving the
 // extension alive but permanently disconnected. Keep setup defensive.
@@ -55,6 +64,19 @@ chrome.alarms.onAlarm.addListener(() => {
 });
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
+chrome.storage.onChanged.addListener((changes) => {
+  if (changes.bbDaemonUrl) {
+    const next = changes.bbDaemonUrl.newValue;
+    daemonUrl = typeof next === 'string' && /^wss?:\/\//.test(next) ? next : DEFAULT_DAEMON_URL;
+    if (ws) {
+      try {
+        ws.close();
+      } catch {}
+      ws = null;
+    }
+    connect();
+  }
+});
 
 // ───────────────────────────── state ─────────────────────────────
 
@@ -110,12 +132,272 @@ function trimNet() {
   }
 }
 
+async function cmdHover(params) {
+  const tab = await resolveTab(params);
+  const selector = selectorOf(params);
+  if (!selector) throw new Error('selector_or_ref_required');
+  const point = await evalInTab(
+    tab.id,
+    (sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      const rect = el.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    },
+    [selector],
+  );
+  if (!point) throw elementNotFound(selector);
+  if (isCdpBlocked(tab)) {
+    await evalInTab(
+      tab.id,
+      (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const options = {
+          bubbles: true,
+          cancelable: true,
+          clientX: rect.left + rect.width / 2,
+          clientY: rect.top + rect.height / 2,
+        };
+        el.dispatchEvent(new MouseEvent('mouseover', options));
+        el.dispatchEvent(new MouseEvent('mouseenter', options));
+        el.dispatchEvent(new MouseEvent('mousemove', options));
+      },
+      [selector],
+    );
+    return { tabId: tab.id, method: 'synthetic', reason: 'cdp_blocked_host' };
+  }
+  try {
+    await withDebugger(tab.id, async (target) => {
+      await sendCdp(target, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0, button: 'none' });
+      await sleep(20);
+      await sendCdp(target, 'Input.dispatchMouseEvent', {
+        type: 'mouseMoved',
+        x: point.x,
+        y: point.y,
+        button: 'none',
+      });
+      await sleep(20);
+    });
+    return { tabId: tab.id, method: 'cdp' };
+  } catch (error) {
+    await evalInTab(
+      tab.id,
+      (sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const options = {
+          bubbles: true,
+          cancelable: true,
+          clientX: rect.left + rect.width / 2,
+          clientY: rect.top + rect.height / 2,
+        };
+        el.dispatchEvent(new MouseEvent('mouseover', options));
+        el.dispatchEvent(new MouseEvent('mouseenter', options));
+        el.dispatchEvent(new MouseEvent('mousemove', options));
+      },
+      [selector],
+    );
+    return { tabId: tab.id, method: 'synthetic', warning: String(error?.message || error) };
+  }
+}
+
+async function cmdScroll(params) {
+  const tab = await resolveTab(params);
+  const selector = selectorOf(params);
+  const align = ['start', 'center', 'end'].includes(params.align) ? params.align : 'center';
+  const state = await evalInTab(
+    tab.id,
+    (sel, dy, dx, mode, target, smooth) => {
+      const options = smooth ? { behavior: 'smooth' } : {};
+      if (sel) {
+        const el = document.querySelector(sel);
+        if (!el) return { found: false, scrollY: window.scrollY, scrollHeight: document.body?.scrollHeight || 0 };
+        el.scrollIntoView({ block: mode, inline: 'nearest', ...options });
+      } else if (target === 'top') {
+        window.scrollTo({ top: 0, ...options });
+      } else if (target === 'bottom') {
+        window.scrollTo({ top: document.documentElement.scrollHeight, ...options });
+      } else {
+        window.scrollBy({ top: dy || 0, left: dx || 0, ...options });
+      }
+      return {
+        found: true,
+        scrollY: Math.round(window.scrollY),
+        scrollHeight: document.body ? document.body.scrollHeight : 0,
+      };
+    },
+    [selector, Number(params.dy || 0), Number(params.dx || 0), align, String(params.to || ''), params.smooth === true],
+  );
+  if (!state.found) throw elementNotFound(selector);
+  return { tabId: tab.id, ...state };
+}
+
+async function cmdSelect(params) {
+  const tab = await resolveTab(params);
+  const selector = selectorOf(params);
+  if (!selector) throw new Error('selector_or_ref_required');
+  const hasValue = params.value !== undefined && params.value !== null;
+  const hasLabel = params.label !== undefined && params.label !== null;
+  if (hasValue === hasLabel) throw new Error('select_value_or_label_required');
+  const result = await evalInTab(
+    tab.id,
+    (sel, value, label) => {
+      const el = document.querySelector(sel);
+      if (!el) return { found: false };
+      if (!(el instanceof HTMLSelectElement)) return { found: true, notSelect: true };
+      let selected = null;
+      if (value !== null) selected = Array.from(el.options).find((option) => option.value === value);
+      if (!selected && label !== null) {
+        selected = Array.from(el.options).find((option) => (option.textContent || '').trim() === label);
+      }
+      if (!selected) {
+        return {
+          found: true,
+          notSelect: false,
+          optionNotFound: true,
+          options: Array.from(el.options).map((option) => ({
+            value: option.value,
+            label: option.textContent || '',
+          })),
+        };
+      }
+      el.value = selected.value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return {
+        found: true,
+        selected: selected.value,
+        options: Array.from(el.options).map((option) => ({
+          value: option.value,
+          label: option.textContent || '',
+          selected: option.selected,
+        })),
+      };
+    },
+    [selector, params.value == null ? null : String(params.value), params.label == null ? null : String(params.label)],
+  );
+  if (!result.found) throw elementNotFound(selector);
+  if (result.notSelect) {
+    const error = new Error(`not_a_select: ${selector}`);
+    error.code = 'NOT_A_SELECT';
+    throw error;
+  }
+  if (result.optionNotFound) {
+    const error = new Error(`option_not_found: ${params.value ?? params.label}`);
+    error.code = 'OPTION_NOT_FOUND';
+    error.hint = `请使用 value 或 label 精确匹配。可选 value：${(result.options || [])
+      .slice(0, 10)
+      .map((option) => option.value)
+      .join(', ')}`;
+    throw error;
+  }
+  return { tabId: tab.id, selected: result.selected, options: (result.options || []).slice(0, 50) };
+}
+
+async function cmdCheck(params) {
+  const tab = await resolveTab(params);
+  const selector = selectorOf(params);
+  if (!selector) throw new Error('selector_or_ref_required');
+  const result = await evalInTab(
+    tab.id,
+    (sel, checked) => {
+      const el = document.querySelector(sel);
+      if (!el) return { found: false };
+      if (!(el instanceof HTMLInputElement) || !['checkbox', 'radio'].includes(el.type)) return { found: true, notCheckable: true };
+      const before = el.checked;
+      if (before !== checked) el.click();
+      return { found: true, before, after: el.checked };
+    },
+    [selector, params.checked !== false],
+  );
+  if (!result.found) throw elementNotFound(selector);
+  if (result.notCheckable) {
+    const error = new Error(`not_a_checkbox_or_radio: ${selector}`);
+    error.code = 'NOT_CHECKABLE';
+    throw error;
+  }
+  return { tabId: tab.id, before: result.before, after: result.after };
+}
+
+async function cmdText(params) {
+  const tab = await resolveTab(params);
+  const selector = selectorOf(params);
+  const max = Number(params.max || 20000);
+  const result = await evalInTab(
+    tab.id,
+    (sel, limit) => {
+      const source = sel ? document.querySelector(sel) : document.body;
+      const raw = source ? (source.innerText || source.textContent || '') : '';
+      const text = raw.replace(/\n{3,}/g, '\n\n');
+      return {
+        found: Boolean(source),
+        text: text.slice(0, limit),
+        length: text.length,
+        truncated: text.length > limit,
+      };
+    },
+    [selector, max],
+  );
+  if (!result.found) throw elementNotFound(selector);
+  return { tabId: tab.id, text: result.text, length: result.length, truncated: result.truncated };
+}
+
+async function cmdDom(params) {
+  const tab = await resolveTab(params);
+  const selector = selectorOf(params);
+  const max = Number(params.max || 50000);
+  const result = await evalInTab(
+    tab.id,
+    (sel, limit, mode) => {
+      const el = sel ? document.querySelector(sel) : document.documentElement;
+      if (!el) return { found: false };
+      const html = mode === 'inner' ? el.innerHTML : el.outerHTML;
+      return { found: true, html: html.slice(0, limit), length: html.length, truncated: html.length > limit };
+    },
+    [selector, max, params.mode === 'inner' ? 'inner' : 'outer'],
+  );
+  if (!result?.found) throw elementNotFound(selector);
+  return { tabId: tab.id, html: result.html, length: result.length, truncated: result.truncated };
+}
+
+async function cmdHistory(params) {
+  const tab = await resolveTab(params);
+  const op = String(params.op || '');
+  if (!['back', 'forward', 'reload'].includes(op)) {
+    throw new Error('op_must_be_back_forward_or_reload');
+  }
+  try {
+    if (op === 'back') await chrome.tabs.goBack(tab.id);
+    else if (op === 'forward') await chrome.tabs.goForward(tab.id);
+    else await chrome.tabs.reload(tab.id);
+  } catch (error) {
+    if (op === 'reload') throw error;
+    const wrapped = new Error(`history_unavailable: ${error?.message || error}`);
+    wrapped.code = 'HISTORY_UNAVAILABLE';
+    wrapped.hint = '当前标签页没有可用的 back/forward 历史记录。';
+    throw wrapped;
+  }
+  await waitForTabComplete(tab.id, Number(params.timeoutMs || 60000)).catch(() => {});
+  return { tabId: tab.id, op, url: (await chrome.tabs.get(tab.id)).url };
+}
+
 function pushNetEntry(entry) {
   nextRev(entry);
   netEntries.push(entry);
   trimNet();
   scheduleSave();
   return entry;
+}
+
+function elementNotFound(selector) {
+  const error = new Error(`element_not_found: ${selector}`);
+  error.code = 'ELEMENT_NOT_FOUND';
+  error.hint = '重新执行 snapshot 获取新的 ref，或检查 CSS selector。';
+  return error;
 }
 
 function pushConsoleEntry(entry) {
@@ -156,7 +438,6 @@ chrome.webRequest.onBeforeRequest.addListener(
       }
     }
     const entry = pushNetEntry({
-      seq: rev,
       ts: Date.now(),
       tabId: details.tabId,
       requestId: details.requestId,
@@ -235,13 +516,64 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg?.type === 'BB_GET_STATUS') {
-    sendResponse({
-      ok: true,
-      connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
-      boundTabId,
-      net: netEntries.length,
-      console: consoleEntries.length,
-    });
+    (async () => {
+      const response = {
+        ok: true,
+        connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+        boundTabId,
+        boundUrl: null,
+        boundTitle: null,
+        daemonUrl,
+        net: netEntries.length,
+        console: consoleEntries.length,
+      };
+      if (boundTabId != null) {
+        try {
+          const tab = await chrome.tabs.get(boundTabId);
+          response.boundUrl = tab?.url || null;
+          response.boundTitle = tab?.title || null;
+        } catch {}
+      }
+      sendResponse(response);
+    })();
+    return true;
+  }
+  if (msg?.type === 'BB_SET_DAEMON') {
+    // Accept http(s) and a bare host:port, and always end up at the /ext path.
+    let url = String(msg.url || '').trim().replace(/^http(s?):\/\//i, 'ws$1://');
+    url = url.replace(/\/+$/, '');
+    if (url && !/\/ext$/.test(url)) url += '/ext';
+    if (!/^wss?:\/\/[^/]+/i.test(url)) {
+      sendResponse({ ok: false, error: 'daemon_url_must_be_ws_or_wss' });
+      return true;
+    }
+    chrome.storage.local
+      .set({ bbDaemonUrl: url })
+      .then(() => {
+        // Reconnect even when the stored value was unchanged: the storage
+        // change event does not fire in that case.
+        daemonUrl = url;
+        if (ws) {
+          try {
+            ws.close();
+          } catch {}
+          ws = null;
+        }
+        connect();
+        sendResponse({ ok: true, url });
+      })
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  if (msg?.type === 'BB_BIND_ACTIVE') {
+    chrome.tabs
+      .query({ active: true, lastFocusedWindow: true })
+      .then(([tab]) => {
+        if (!tab) throw new Error('no_active_tab');
+        boundTabId = tab.id;
+        sendResponse({ ok: true, tabId: tab.id, url: tab.url, title: tab.title });
+      })
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;
   }
   if (msg?.type !== 'BB_EVENT') return false;
@@ -250,7 +582,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (event.kind === 'net') ingestHookNet(tabId, event);
   else if (event.kind === 'console') {
     pushConsoleEntry({
-      seq: rev,
       ts: event.ts || Date.now(),
       tabId,
       level: event.level || 'log',
@@ -286,7 +617,6 @@ function ingestHookNet(tabId, event) {
     return;
   }
   pushNetEntry({
-    seq: rev,
     ts: now,
     tabId,
     requestId: null,
@@ -307,10 +637,11 @@ function ingestHookNet(tabId, event) {
 
 // ───────────────────────────── websocket ─────────────────────────────
 
-function connect() {
+async function connect() {
   if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
+  await configReady;
   try {
-    ws = new WebSocket(DAEMON_URL);
+    ws = new WebSocket(daemonUrl);
   } catch {
     scheduleReconnect();
     return;
@@ -379,8 +710,22 @@ async function handleCommand(cmd) {
       return cmdConsoleLog(cmd);
     case 'click':
       return cmdClick(cmd);
+    case 'hover':
+      return cmdHover(cmd);
+    case 'scroll':
+      return cmdScroll(cmd);
+    case 'select':
+      return cmdSelect(cmd);
+    case 'check':
+      return cmdCheck(cmd);
     case 'type':
       return cmdType(cmd);
+    case 'text':
+      return cmdText(cmd);
+    case 'dom':
+      return cmdDom(cmd);
+    case 'history':
+      return cmdHistory(cmd);
     case 'key':
       return cmdKey(cmd);
     case 'upload':
@@ -541,6 +886,9 @@ function pageSnapshot(opts) {
   };
   const selector =
     'a,button,input,textarea,select,summary,[role="button"],[role="link"],[role="tab"],[contenteditable="true"],[onclick]';
+  // Drop refs from the previous snapshot so a stale rN cannot resolve to a
+  // different element after the page changed.
+  document.querySelectorAll('[data-bb-ref]').forEach((el) => el.removeAttribute('data-bb-ref'));
   const nodes = Array.from(document.querySelectorAll(selector)).filter(visible).slice(0, max);
   const elements = nodes.map((el, index) => {
     const ref = `r${index + 1}`;
@@ -572,6 +920,11 @@ function pageSnapshot(opts) {
   return {
     url: location.href,
     title: document.title,
+    frames: Array.from(document.querySelectorAll('iframe')).slice(0, 50).map((frame, index) => ({
+      index,
+      src: frame.getAttribute('src') || null,
+      name: frame.getAttribute('name') || null,
+    })),
     scroll: { y: Math.round(window.scrollY), height: document.body ? document.body.scrollHeight : 0 },
     text: (document.body ? document.body.innerText : '').replace(/\n{3,}/g, '\n\n').slice(0, 4000),
     elements,
@@ -636,6 +989,13 @@ async function cmdEval(params) {
 }
 
 function cmdNetwork(params) {
+  if (params.clear) {
+    const cleared = netEntries.length;
+    netEntries.length = 0;
+    pendingRequests.clear();
+    scheduleSave();
+    return { cleared, cursor: rev };
+  }
   const cursor = Number(params.cursor || 0);
   const filter = params.filter ? String(params.filter) : null;
   const tabId = params.tabId ?? null;
@@ -647,6 +1007,7 @@ function cmdNetwork(params) {
     .filter((entry) => entry.rev > cursor)
     .filter((entry) => (tabId == null ? true : entry.tabId === tabId))
     .filter((entry) => (filter ? entry.url.includes(filter) : true))
+    .filter((entry) => (params.method ? entry.method.toLowerCase() === String(params.method).toLowerCase() : true))
     .slice(-limit)
     .map((entry) => ({
       rev: entry.rev,
@@ -671,6 +1032,12 @@ function cmdNetwork(params) {
 }
 
 function cmdConsoleLog(params) {
+  if (params.clear) {
+    const cleared = consoleEntries.length;
+    consoleEntries.length = 0;
+    scheduleSave();
+    return { cleared, cursor: rev };
+  }
   const cursor = Number(params.cursor || 0);
   const filter = params.filter ? String(params.filter) : null;
   const limit = Number(params.limit || 200);
@@ -705,61 +1072,73 @@ async function cmdClick(params) {
     [selector],
   );
   if (!box) {
-    const error = new Error(`element_not_found: ${selector}`);
-    error.code = 'ELEMENT_NOT_FOUND';
-    error.hint = '重新执行 snapshot 获取新的 ref。';
-    throw error;
+    throw elementNotFound(selector);
   }
+  const buttonName = ['left', 'right', 'middle'].includes(params.button) ? params.button : 'left';
+  const double = params.double === true;
   if (isCdpBlocked(tab)) {
     await evalInTab(
       tab.id,
-      (sel) => {
+      (sel, isDouble) => {
         const el = document.querySelector(sel);
-        if (el) el.click();
+        if (!el) return;
+        el.click();
+        // A second synthetic click would undo a checkbox/radio toggle.
+        if (isDouble && !/^(checkbox|radio)$/i.test(el.type || '')) el.click();
       },
-      [selector],
+      [selector, double],
     );
-    return { tabId: tab.id, method: 'synthetic', reason: 'cdp_blocked_host' };
+    return { tabId: tab.id, method: 'synthetic', button: buttonName, double, reason: 'cdp_blocked_host' };
   }
   try {
     await withDebugger(tab.id, async (target) => {
-      await sendCdp(target, 'Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: box.x,
-        y: box.y,
-        button: 'none',
-        buttons: 0,
-      });
-      await sleep(20);
-      await sendCdp(target, 'Input.dispatchMouseEvent', {
-        type: 'mousePressed',
-        x: box.x,
-        y: box.y,
-        button: 'left',
-        buttons: 1,
-        clickCount: 1,
-      });
-      await sleep(30);
-      await sendCdp(target, 'Input.dispatchMouseEvent', {
-        type: 'mouseReleased',
-        x: box.x,
-        y: box.y,
-        button: 'left',
-        buttons: 0,
-        clickCount: 1,
-      });
+      const press = async (clickCount) => {
+        await sendCdp(target, 'Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: box.x,
+          y: box.y,
+          button: 'none',
+        });
+        await sendCdp(target, 'Input.dispatchMouseEvent', {
+          type: 'mousePressed',
+          x: box.x,
+          y: box.y,
+          button: buttonName,
+          clickCount,
+        });
+        await sleep(30);
+        await sendCdp(target, 'Input.dispatchMouseEvent', {
+          type: 'mouseReleased',
+          x: box.x,
+          y: box.y,
+          button: buttonName,
+          clickCount,
+        });
+        await sleep(30);
+      };
+      await press(1);
+      if (double) await press(2);
     });
-    return { tabId: tab.id, method: 'cdp' };
+    return { tabId: tab.id, method: 'cdp', button: buttonName, double };
   } catch (error) {
     await evalInTab(
       tab.id,
-      (sel) => {
+      (sel, isDouble) => {
         const el = document.querySelector(sel);
-        if (el) el.click();
+        if (!el) return;
+        el.click();
+        // A second synthetic click would undo a checkbox/radio toggle.
+        if (isDouble && !/^(checkbox|radio)$/i.test(el.type || '')) el.click();
       },
-      [selector],
+      [selector, double],
     );
-    return { tabId: tab.id, method: 'synthetic', warning: String(error?.message || error) };
+    return {
+      tabId: tab.id,
+      method: 'synthetic',
+      button: buttonName,
+      double,
+      warning: String(error?.message || error),
+    };
   }
 }
 
@@ -792,9 +1171,7 @@ async function cmdType(params) {
   if (selector) {
     const found = await focusElement(tab.id, selector, params.clear !== false);
     if (!found) {
-      const error = new Error(`element_not_found: ${selector}`);
-      error.code = 'ELEMENT_NOT_FOUND';
-      throw error;
+      throw elementNotFound(selector);
     }
   }
   if (isCdpBlocked(tab)) {
@@ -814,15 +1191,20 @@ async function cmdType(params) {
     );
     return { tabId: tab.id, method: 'synthetic', length: text.length, reason: 'cdp_blocked_host' };
   }
-  const delay = Number(params.delayMs || 25);
+  const bulk = params.delayMs === undefined && text.length > 40;
+  const delay = Number(params.delayMs ?? 25);
   try {
     await withDebugger(tab.id, async (target) => {
-      for (const char of text) {
-        await sendCdp(target, 'Input.insertText', { text: char });
-        await sleep(delay);
+      if (bulk) {
+        await sendCdp(target, 'Input.insertText', { text });
+      } else {
+        for (const char of text) {
+          await sendCdp(target, 'Input.insertText', { text: char });
+          await sleep(delay);
+        }
       }
     });
-    return { tabId: tab.id, method: 'cdp', length: text.length };
+    return { tabId: tab.id, method: 'cdp', length: text.length, mode: bulk ? 'bulk' : 'per-char' };
   } catch (error) {
     if (!selector) throw error;
     await evalInTab(
@@ -838,7 +1220,13 @@ async function cmdType(params) {
       },
       [selector, text],
     );
-    return { tabId: tab.id, method: 'synthetic', length: text.length, warning: String(error?.message || error) };
+    return {
+      tabId: tab.id,
+      method: 'synthetic',
+      length: text.length,
+      mode: 'synthetic',
+      warning: String(error?.message || error),
+    };
   }
 }
 
@@ -911,9 +1299,7 @@ async function cmdUpload(params) {
     const { root } = await sendCdp(target, 'DOM.getDocument', { depth: 0 });
     const { nodeId } = await sendCdp(target, 'DOM.querySelector', { nodeId: root.nodeId, selector });
     if (!nodeId) {
-      const error = new Error(`element_not_found: ${selector}`);
-      error.code = 'ELEMENT_NOT_FOUND';
-      throw error;
+      throw elementNotFound(selector);
     }
     await sendCdp(target, 'DOM.setFileInputFiles', { nodeId, files });
   });
@@ -1009,6 +1395,23 @@ async function cmdWait(params) {
     }
     return { tabId: tab.id, kind, matched: false, elapsedMs: Date.now() - started };
   }
+  if (kind === 'networkidle') {
+    const quietMs = Number(params.quietMs ?? 500);
+    const started = Date.now();
+    let lastCount = netEntries.length;
+    let quietStart = Date.now();
+    while (Date.now() - started < timeout) {
+      if (netEntries.length !== lastCount) {
+        lastCount = netEntries.length;
+        quietStart = Date.now();
+      }
+      if (Date.now() - quietStart >= quietMs) {
+        return { tabId: tab.id, kind, matched: true, elapsedMs: Date.now() - started };
+      }
+      await sleep(100);
+    }
+    return { tabId: tab.id, kind, matched: false, elapsedMs: Date.now() - started };
+  }
   throw new Error(`unsupported_wait_kind: ${kind}`);
 }
 
@@ -1072,10 +1475,19 @@ async function cmdCookies(params) {
   }));
 }
 
-function cmdStatus() {
+async function cmdStatus() {
+  const bound = boundTabId == null ? null : await chrome.tabs.get(boundTabId).catch(() => null);
   return {
     connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
     boundTabId,
+    tab: bound
+      ? {
+          tabId: bound.id,
+          url: bound.url,
+          title: bound.title,
+        }
+      : null,
+    daemonUrl,
     netEntries: netEntries.length,
     consoleEntries: consoleEntries.length,
     rev,

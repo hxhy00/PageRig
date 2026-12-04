@@ -68,9 +68,11 @@ tool(
     inputSchema: {
       cursor: z.number().int().optional(),
       filter: z.string().optional().describe('Substring matched against the URL.'),
+      method: z.string().optional().describe('Case-insensitive HTTP method filter.'),
       limit: z.number().int().min(1).max(500).optional(),
-      raw: z.boolean().optional(),
+      clear: z.boolean().optional(),
       tabId,
+      raw: z.boolean().optional(),
     },
   },
   (args) => call('network', { ...args, ...(args.raw ? { bodyLimit: 2000000 } : {}) }).then(ok),
@@ -83,6 +85,7 @@ tool(
     inputSchema: {
       cursor: z.number().int().optional(),
       filter: z.string().optional(),
+      clear: z.boolean().optional(),
       limit: z.number().int().min(1).max(500).optional(),
     },
   },
@@ -94,9 +97,24 @@ tool(
   {
     description:
       'Click an element by ref from browser_snapshot or by CSS selector. Uses a real CDP mouse event, with a synthetic fallback.',
-    inputSchema: { ref: z.string().optional(), selector: z.string().optional(), tabId },
+    inputSchema: {
+      ref: z.string().optional(),
+      selector: z.string().optional(),
+      double: z.boolean().optional().describe('Double click (two clicks with clickCount 1 then 2).'),
+      button: z.enum(['left', 'right', 'middle']).optional(),
+      tabId,
+    },
   },
   (args) => call('click', args).then(ok),
+);
+
+tool(
+  'browser_status',
+  {
+    description: 'Report the bound tab, capture counters and daemon/extension connectivity.',
+    inputSchema: {},
+  },
+  () => call('status').then(ok),
 );
 
 tool(
@@ -122,6 +140,126 @@ tool(
     inputSchema: { key: z.string(), tabId },
   },
   (args) => call('key', args).then(ok),
+);
+
+tool(
+  'browser_hover',
+  {
+    description: 'Hover ref/selector via CDP mouse movement, or synthetic mouseover/mouseenter fallback.',
+    inputSchema: { ref: z.string().optional(), selector: z.string().optional(), tabId },
+  },
+  (args) => call('hover', args).then(ok),
+);
+
+tool(
+  'browser_scroll',
+  {
+    description: 'Scroll an element into view or scroll the window; changes viewport and may fire scroll listeners.',
+    inputSchema: {
+      ref: z.string().optional(),
+      selector: z.string().optional(),
+      dy: z.number().optional(),
+      dx: z.number().optional(),
+      align: z.enum(['start', 'center', 'end']).optional(),
+      to: z.enum(['top', 'bottom']).optional(),
+      smooth: z.boolean().optional(),
+      tabId,
+    },
+  },
+  (args) => call('scroll', args).then(ok),
+);
+
+tool(
+  'browser_select',
+  {
+    description: 'Select a value or exact visible label in a <select> and dispatch input/change events.',
+    inputSchema: {
+      ref: z.string().optional(),
+      selector: z.string().optional(),
+      value: z.string().optional(),
+      label: z.string().optional(),
+      tabId,
+    },
+  },
+  (args) => call('select', args).then(ok),
+);
+
+tool(
+  'browser_check',
+  {
+    description: 'Set a checkbox or radio to checked/unchecked with a native click when the state changes.',
+    inputSchema: {
+      ref: z.string().optional(),
+      selector: z.string().optional(),
+      checked: z.boolean().optional(),
+      tabId,
+    },
+  },
+  (args) => call('check', args).then(ok),
+);
+
+tool(
+  'browser_text',
+  {
+    description: 'Read page or element visible text with repeated blank lines collapsed.',
+    inputSchema: {
+      ref: z.string().optional(),
+      selector: z.string().optional(),
+      max: z.number().int().min(1).max(200000).optional(),
+      tabId,
+    },
+  },
+  (args) => call('text', args).then(ok),
+);
+
+tool(
+  'browser_dom',
+  {
+    description: "Read outerHTML or innerHTML for an element; defaults to the document's root element.",
+    inputSchema: {
+      ref: z.string().optional(),
+      selector: z.string().optional(),
+      mode: z.enum(['outer', 'inner']).optional(),
+      max: z.number().int().min(1).max(200000).optional(),
+      tabId,
+    },
+  },
+  (args) => call('dom', args).then(ok),
+);
+
+tool(
+  'browser_history',
+  {
+    description: 'Navigate tab history back/forward or reload it, then wait for the load event.',
+    inputSchema: {
+      op: z.enum(['back', 'forward', 'reload']),
+      timeoutMs: z.number().int().optional(),
+      tabId,
+    },
+  },
+  (args) => call('history', args).then(ok),
+);
+
+tool(
+  'browser_cookies',
+  {
+    description: 'Read cookies for an optional domain or URL, including HttpOnly cookies.',
+    inputSchema: { domain: z.string().optional(), url: z.string().optional() },
+  },
+  (args) => call('cookies', args).then(ok),
+);
+
+tool(
+  'browser_upload',
+  {
+    description: 'Attach local files to an <input type="file"> through CDP without opening the native picker.',
+    inputSchema: {
+      selector: z.string(),
+      files: z.array(z.string()).min(1),
+      tabId,
+    },
+  },
+  (args) => call('upload', args).then(ok),
 );
 
 tool(
@@ -164,11 +302,13 @@ tool(
   {
     description:
       'Wait until a condition holds: kind=selector (CSS present), kind=text (body text contains), ' +
-      'kind=xhr (a captured request URL contains the value) or kind=idle (DOM stops growing).',
+      'kind=xhr (a captured request URL contains the value), kind=idle (DOM stops growing) or ' +
+      'kind=networkidle (no new captured request for quietMs).',
     inputSchema: {
-      kind: z.enum(['selector', 'text', 'xhr', 'idle']),
+      kind: z.enum(['selector', 'text', 'xhr', 'idle', 'networkidle']),
       value: z.string().default(''),
       timeoutMs: z.number().int().min(100).max(120000).optional(),
+      quietMs: z.number().int().min(100).max(10000).optional(),
       tabId,
     },
   },

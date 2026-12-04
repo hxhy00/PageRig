@@ -23,6 +23,15 @@
       .row b {
         color: #171717;
         font-weight: 500;
+        overflow-wrap: anywhere;
+      }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 5px 6px;
+        border: 1px solid rgba(23, 23, 23, 0.15);
+        border-radius: 6px;
+        font: inherit;
       }
       button {
         margin-top: 10px;
@@ -41,6 +50,11 @@
     <div class="row"><span>绑定标签页</span><b id="tab">--</b></div>
     <div class="row"><span>网络记录</span><b id="net">--</b></div>
     <div class="row"><span>console</span><b id="con">--</b></div>
+    <label for="daemon-url">daemon 地址</label>
+    <input id="daemon-url" spellcheck="false" placeholder="127.0.0.1:17321 或 ws://127.0.0.1:17321/ext" />
+    <button id="save-daemon">保存并重连</button>
+    <button id="bind-active">绑定当前标签页</button>
+    <div class="row"><span>页面</span><b id="bound-url">--</b></div>
     <button id="refresh">刷新</button>
     <script src="popup.js"></script>
   </body>

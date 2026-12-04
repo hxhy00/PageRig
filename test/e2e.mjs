@@ -45,6 +45,14 @@ async function resolveChrome() {
       }
     }
   }
+  for (const candidate of [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ]) {
+    if (existsSync(candidate)) return candidate;
+  }
   return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 }
 const FIXTURE_PORT = 18080;
@@ -60,8 +68,13 @@ const FIXTURE = `<!doctype html>
 <title>PageRig Fixture</title>
 <h1>PageRig Fixture</h1>
 <input id="name" placeholder="输入名字">
+<select id="pick"><option value="a">A</option><option value="b">B</option><option value="c">C</option></select>
+<input id="agree" type="checkbox">
+<div id="tall" style="height:3000px"></div>
+<div id="hoverbox" style="width:120px;height:40px;background:#eee" onmouseover="document.getElementById('status').textContent='hovered'">hover</div>
 <button id="submit" onclick="submitForm()">提交</button>
-<div id="status">idle</div>
+<div id="status" onmouseover="document.getElementById('status').textContent='hovered'">idle</div>
+<iframe id="frame" srcdoc="<p>inner</p>"></iframe>
 <script>
 window.__TESTVAR = 'ok';
 window.__CLICKS = 0;
@@ -75,10 +88,20 @@ fetch('/api/echo?q=1', { method: 'POST', body: JSON.stringify({ ping: 1 }) })
   .then(function (d) { console.log('api result', d); });
 </script>`;
 
+const SECOND_PAGE = `<!doctype html>
+<meta charset="utf-8">
+<title>PageRig Second</title>
+<h1>Second</h1>`;
+
 const fixtureServer = createServer((req, res) => {
   if (req.url?.startsWith('/api/echo')) {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ pong: true, path: req.url }));
+    return;
+  }
+  if (req.url?.startsWith('/second')) {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(SECOND_PAGE);
     return;
   }
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -153,6 +176,8 @@ async function main() {
   });
   await sleep(600);
   process.env.BB_PORT = String(TEST_DAEMON_PORT);
+  // The test owns its daemon; autostart would race it on the same port.
+  process.env.BB_NO_AUTOSTART = '1';
 
   const chromeArgs = [
     `--user-data-dir=${PROFILE_DIR}`,
@@ -165,6 +190,8 @@ async function main() {
     `http://127.0.0.1:${FIXTURE_PORT}/`,
   ];
   if (!HEADFUL) chromeArgs.push('--headless=new');
+  // Containers (CI runners) often run as root, where Chrome refuses to start sandboxed.
+  if (process.env.BB_NO_SANDBOX === '1') chromeArgs.push('--no-sandbox', '--disable-dev-shm-usage');
   const chromeBinary = await resolveChrome();
   console.log(`[e2e] browser: ${chromeBinary}`);
   spawnChild('chrome', chromeBinary, chromeArgs);
@@ -186,6 +213,11 @@ async function main() {
   check('snapshot: title', snap.title === 'PageRig Fixture', snap.title);
   check('snapshot: has button ref', Boolean(button), snap.elements.slice(0, 5));
   check('snapshot: has input ref', Boolean(input), snap.elements.slice(0, 5));
+  check(
+    'snapshot: frames',
+    Array.isArray(snap.frames) && snap.frames.length === 1 && snap.frames[0].index === 0,
+    snap.frames,
+  );
 
   // 3. eval in MAIN world
   const testVar = await call('eval', { code: 'window.__TESTVAR' });
@@ -212,6 +244,35 @@ async function main() {
   const con = await call('console', { filter: 'hello from page' });
   check('console: page log', con.entries.some((entry) => entry.text.includes('hello from page')), con.entries);
 
+  // hover
+  const hovered = await call('hover', { selector: '#hoverbox' });
+  check('hover: via cdp', hovered.method === 'cdp', hovered);
+  await sleep(300);
+  const hoverText = await call('eval', { code: "document.querySelector('#status').textContent" });
+  check('hover: status changed', hoverText.value === 'hovered', hoverText);
+
+  // scroll
+  const scrolled = await call('scroll', { to: 'bottom' });
+  check('scroll: tall page bottom', scrolled.scrollY > 0, scrolled);
+  const scrollValue = await call('eval', { code: 'window.scrollY' });
+  check('scroll: viewport moved', scrollValue.value > 0, scrollValue);
+
+  // select and checkbox
+  const selected = await call('select', { selector: '#pick', value: 'b' });
+  check('select: option applied', selected.selected === 'b', selected);
+  const selectedValue = await call('eval', { code: "document.querySelector('#pick').value" });
+  check('select: DOM value', selectedValue.value === 'b', selectedValue);
+  const checked = await call('check', { selector: '#agree' });
+  check('check: checkbox checked', checked.after === true, checked);
+  const checkedValue = await call('eval', { code: "document.querySelector('#agree').checked" });
+  check('check: DOM state', checkedValue.value === true, checkedValue);
+
+  // text and DOM extraction
+  const text = await call('text', { selector: '#status' });
+  check('text: element text', text.text.length > 0, text);
+  const dom = await call('dom', { selector: '#name' });
+  check('dom: outer html', dom.html.includes('id="name"'), dom);
+
   // 6. real click through CDP
   const clicked = await call('click', { ref: button.ref });
   check('click: via cdp', clicked.method === 'cdp', clicked);
@@ -223,6 +284,12 @@ async function main() {
   check('type: via cdp', typed.method === 'cdp', typed);
   const value = await call('eval', { code: "document.querySelector('#name').value" });
   check('type: value applied', value.value === 'abc', value);
+
+  // long text takes the CDP bulk-insert path and stays fast in tests.
+  const bulkTyped = await call('type', { ref: input.ref, text: 'x'.repeat(200) });
+  check('type: bulk path', bulkTyped.mode === 'bulk' && bulkTyped.length === 200, bulkTyped);
+  const bulkValue = await call('eval', { code: "document.querySelector('#name').value" });
+  check('type: bulk length', bulkValue.value.length === 200, bulkValue.value.length);
 
   // 8. wait
   const waited = await call('wait', { kind: 'text', value: '已提交', timeoutMs: 5000 });
@@ -239,6 +306,20 @@ async function main() {
   const tabs = await call('tabs', { op: 'list' });
   check('tabs: list', Array.isArray(tabs) && tabs.length >= 1, tabs.length);
 
+  // network clear
+  const netBefore = await call('network', {});
+  const netClear = await call('network', { clear: true });
+  check('network: cleared', netClear.cleared > 0, netClear);
+  const netAfter = await call('network', {});
+  check('network: capture empty', netAfter.count < netBefore.count, { before: netBefore.count, after: netAfter.count });
+
+  // history (status reports the bound tab, so bind explicitly first)
+  await call('bind');
+  await call('navigate', { url: `${base}second` });
+  await call('history', { op: 'back' });
+  const historyTab = await call('status');
+  check('history: back to fixture', historyTab.tab.url === base, historyTab.tab);
+
   // 11. CLI surface
   const cliRun = await promisify(execFile)(
     process.execPath,
@@ -248,7 +329,25 @@ async function main() {
   const cliPayload = JSON.parse(cliRun.stdout);
   check('cli: eval', cliPayload.value === 'ok', cliRun.stdout.slice(0, 200));
 
-  // 12. MCP surface (stdio) on the same running browser
+  const runCli = async (...args) => {
+    const out = await promisify(execFile)(process.execPath, [path.join(ROOT, 'cli.mjs'), ...args], {
+      cwd: ROOT,
+      env: { ...process.env, BB_PORT: String(TEST_DAEMON_PORT) },
+    });
+    return JSON.parse(out.stdout);
+  };
+  const cliText = await runCli('text', '--selector', '#status');
+  check('cli: text', typeof cliText.text === 'string', cliText.text);
+  // Positional target: `rN` is a ref, anything else is a CSS selector.
+  const cliDom = await runCli('dom', '#status');
+  check('cli: dom positional selector', cliDom.html.includes('id="status"'), cliDom.html);
+  const cliCheck = await runCli('check', '#agree', '--off');
+  check('cli: check --off', cliCheck.after === false, cliCheck);
+
+  // 12. MCP surface (stdio) on the same running browser. The capture buffer was
+  // cleared above, so fire a fresh probe request for the network tool.
+  await call('eval', { code: "fetch('/api/echo?mcp=1').then((r) => r.json()).then((d) => d.pong)" });
+  await sleep(300);
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [path.join(ROOT, 'mcp-server.mjs')],
@@ -258,7 +357,7 @@ async function main() {
   try {
     await client.connect(transport);
     const tools = await client.listTools();
-    check('mcp: tools listed', tools.tools.length >= 10, tools.tools.map((tool) => tool.name));
+    check('mcp: tools listed', tools.tools.length >= 21, tools.tools.map((tool) => tool.name));
     const snapResult = await client.callTool({ name: 'browser_snapshot', arguments: {} });
     const snapPayload = JSON.parse(snapResult.content[0].text);
     check('mcp: snapshot tool', snapPayload.title === 'PageRig Fixture', snapPayload.title);
@@ -268,6 +367,12 @@ async function main() {
     });
     const netPayload = JSON.parse(netResult.content[0].text);
     check('mcp: network tool', netPayload.count > 0, netPayload.count);
+    const textResult = await client.callTool({
+      name: 'browser_text',
+      arguments: { selector: '#status' },
+    });
+    const textPayload = JSON.parse(textResult.content[0].text);
+    check('mcp: text tool', textPayload.text.length > 0, textPayload);
   } finally {
     await client.close().catch(() => {});
   }
