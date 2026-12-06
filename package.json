@@ -8,7 +8,7 @@
     "node": ">=22"
   },
   "bin": {
-    "pagerig": "./mcp-server.mjs"
+    "pagerig": "mcp-server.mjs"
   },
   "files": [
     "mcp-server.mjs",

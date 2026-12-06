@@ -236,4 +236,12 @@ jobs:
         run: ./mcp-publisher login github-oidc
 
       - name: Publish server
-        run: ./mcp-publisher publish
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if ./mcp-publisher publish; then
+              exit 0
+            fi
+            echo "MCP Registry publish failed (attempt ${attempt}); retrying in 15s..."
+            sleep 15
+          done
+          exit 1
