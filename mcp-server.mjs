@@ -10,9 +10,10 @@ import { writeFile } from 'node:fs/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import pkg from './package.json' with { type: 'json' };
 import { startBridge } from './lib/bridge.mjs';
 
-const server = new McpServer({ name: 'pagerig', version: '0.1.0' });
+const server = new McpServer({ name: 'pagerig', version: pkg.version });
 const port = Number(process.env.BB_PORT || 17321);
 
 let bridge = null;
