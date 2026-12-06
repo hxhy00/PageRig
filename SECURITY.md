@@ -3,7 +3,7 @@
 ## 报告漏洞
 
 请不要在公开 issue 中披露安全问题。请通过 GitHub 的
-[Security Advisories](https://github.com/hxhy00/pagerig/security/advisories/new)
+[Security Advisories](https://github.com/hxhy00/PageRig/security/advisories/new)
 私下报告，并附上：
 
 - 受影响的版本；

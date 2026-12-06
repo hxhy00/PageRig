@@ -1,6 +1,6 @@
 # PageRig
 
-[![CI](https://github.com/hxhy00/pagerig/actions/workflows/ci.yml/badge.svg)](https://github.com/hxhy00/pagerig/actions/workflows/ci.yml)
+[![CI](https://github.com/hxhy00/PageRig/actions/workflows/ci.yml/badge.svg)](https://github.com/hxhy00/PageRig/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/pagerig.svg)](https://www.npmjs.com/package/pagerig)
 [![license](https://img.shields.io/github/license/hxhy00/pagerig.svg)](LICENSE)
 
@@ -12,7 +12,7 @@ PageRig 由一个 Chrome 扩展和一个本地 MCP server 组成。MCP server �
 
 ## 快速开始
 
-1. 从 [GitHub Releases](https://github.com/hxhy00/pagerig/releases) 下载
+1. 从 [GitHub Releases](https://github.com/hxhy00/PageRig/releases) 下载
    `pagerig-extension-vX.Y.Z.zip`，解压后在 `chrome://extensions` 里用
    **加载已解压的扩展程序** 加载。
 2. 在 MCP 客户端里配置 `npx -y pagerig`，或使用预编译二进制。
@@ -58,7 +58,7 @@ HTTP 命令接口，也没有 CLI。浏览器操作全部在扩展里执行，MC
 
 ### 从 Release 安装（推荐）
 
-1. 打开 [Releases](https://github.com/hxhy00/pagerig/releases)；
+1. 打开 [Releases](https://github.com/hxhy00/PageRig/releases)；
 2. 下载最新的 `pagerig-extension-vX.Y.Z.zip`；
 3. 解压到一个固定目录；
 4. 打开 `chrome://extensions`，开启右上角 **开发者模式**；
@@ -68,7 +68,7 @@ HTTP 命令接口，也没有 CLI。浏览器操作全部在扩展里执行，MC
 ### 从源码安装
 
 ```bash
-git clone https://github.com/hxhy00/pagerig.git
+git clone https://github.com/hxhy00/PageRig.git
 cd pagerig
 npm install
 ```

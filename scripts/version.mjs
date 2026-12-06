@@ -27,6 +27,18 @@ function writeJson(file, value) {
   writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** Replace only the version string so hand-formatted JSON keeps its layout. */
+function writeJsonVersion(file, version, all = false) {
+  const text = readFileSync(file, 'utf8');
+  let replaced = 0;
+  const next = text.replace(/"version":\s*"[^"]+"/g, (match) => {
+    replaced++;
+    return !all && replaced > 1 ? match : `"version": "${version}"`;
+  });
+  if (!replaced) throw new Error(`version_not_found: ${file}`);
+  writeFileSync(file, next);
+}
+
 function setVersion(version) {
   if (!SEMVER.test(version)) {
     throw new Error(`invalid_version: ${version}`);
@@ -41,14 +53,8 @@ function setVersion(version) {
   if (lock.packages?.['']) lock.packages[''].version = version;
   writeJson(LOCK_PATH, lock);
 
-  const manifest = readJson(MANIFEST_PATH);
-  manifest.version = version;
-  writeJson(MANIFEST_PATH, manifest);
-
-  const server = readJson(SERVER_PATH);
-  server.version = version;
-  for (const item of server.packages || []) item.version = version;
-  writeJson(SERVER_PATH, server);
+  writeJsonVersion(MANIFEST_PATH, version);
+  writeJsonVersion(SERVER_PATH, version, true);
 
   console.log(`version set to ${version}`);
 }

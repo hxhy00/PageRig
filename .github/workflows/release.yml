@@ -156,12 +156,27 @@ jobs:
           cache: npm
           registry-url: https://registry.npmjs.org
 
+      # Trusted publishing requires npm CLI 11.5.1+; Node 22 ships an older npm.
+      - name: Update npm CLI
+        run: npm install --global 'npm@^11.15.0'
+
       - run: npm ci
 
+      - name: Check published version
+        id: published
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if npm view "pagerig@$VERSION" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "pagerig@$VERSION is already published"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Uses npm trusted publishing (OIDC); no NODE_AUTH_TOKEN/NPM_TOKEN here.
       - name: Publish package
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        if: steps.published.outputs.exists != 'true'
+        run: npm publish --access public
 
   release:
     needs:
