@@ -1,17 +1,49 @@
 {
   "name": "pagerig",
   "version": "0.1.0",
-  "private": true,
-  "type": "module",
   "description": "Local bridge that lets an agent read and drive the user's already-logged-in Chrome.",
-  "bin": {
-    "bb": "./cli.mjs"
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
   },
+  "bin": {
+    "pagerig": "./mcp-server.mjs"
+  },
+  "files": [
+    "mcp-server.mjs",
+    "lib/",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
   "scripts": {
-    "daemon": "node daemon/server.mjs",
     "mcp": "node mcp-server.mjs",
-    "bb": "node cli.mjs",
-    "test": "node test/e2e.mjs"
+    "build": "bun build mcp-server.mjs --compile --outfile dist/pagerig",
+    "test": "node test/e2e.mjs",
+    "version:set": "node scripts/version.mjs set",
+    "version:check": "node scripts/version.mjs check",
+    "pack:check": "npm pack --dry-run"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hxhy00/pagerig.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hxhy00/pagerig/issues"
+  },
+  "homepage": "https://github.com/hxhy00/pagerig#readme",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "chrome",
+    "browser-automation",
+    "browser-control",
+    "ai-agent"
+  ],
+  "mcpName": "io.github.hxhy00/pagerig",
+  "publishConfig": {
+    "access": "public"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

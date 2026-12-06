@@ -1,17 +1,41 @@
 #!/usr/bin/env node
 /**
- * MCP server exposing the PageRig daemon to an agent.
+ * PageRig MCP server.
  *
- * Transport: stdio. Requires the daemon (`npm run daemon`) and the extension
- * to be connected; every tool reports that as a readable error otherwise.
+ * Transport: stdio. This process also owns the loopback WebSocket bridge that
+ * the Chrome extension connects to, so browser commands are dispatched
+ * in-process. There is no separate daemon and no HTTP command endpoint.
  */
 import { writeFile } from 'node:fs/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { call } from './lib/client.mjs';
+import { startBridge } from './lib/bridge.mjs';
 
 const server = new McpServer({ name: 'pagerig', version: '0.1.0' });
+const port = Number(process.env.BB_PORT || 17321);
+
+let bridge = null;
+let startupError = null;
+
+try {
+  bridge = await startBridge({ port });
+} catch (error) {
+  startupError = error;
+  console.error(`[pagerig] bridge failed to start (${error.code || 'BRIDGE_START_FAILED'}): ${error.message}`);
+  if (error.hint) console.error(`[pagerig] ${error.hint}`);
+}
+
+async function call(action, params = {}, timeoutMs) {
+  if (startupError) throw startupError;
+  if (!bridge) {
+    const error = new Error('bridge_not_started');
+    error.code = 'BRIDGE_NOT_STARTED';
+    error.hint = 'PageRig bridge 未启动。';
+    throw error;
+  }
+  return bridge.call(action, params, timeoutMs);
+}
 
 function ok(data) {
   return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
@@ -111,10 +135,39 @@ tool(
 tool(
   'browser_status',
   {
-    description: 'Report the bound tab, capture counters and daemon/extension connectivity.',
+    description:
+      'Report the bridge state, bound tab, capture counters and extension connectivity. ' +
+      'Works even before the extension connects, and reports PORT_IN_USE when another MCP server owns the port.',
     inputSchema: {},
   },
-  () => call('status').then(ok),
+  async () => {
+    const local = bridge
+      ? bridge.status()
+      : {
+          connected: false,
+          everConnected: false,
+          extensionVersion: null,
+          host: null,
+          port,
+          pending: 0,
+          uptimeMs: 0,
+        };
+    let extension = null;
+    if (bridge && local.connected) {
+      extension = await bridge.call('status').catch(() => null);
+    }
+    return ok({
+      ...local,
+      ...(extension || {}),
+      startupError: startupError
+        ? {
+            code: startupError.code || 'BRIDGE_START_FAILED',
+            message: String(startupError.message || startupError),
+            hint: startupError.hint,
+          }
+        : null,
+    });
+  },
 );
 
 tool(
@@ -337,4 +390,27 @@ tool(
   (args) => call('bind', args).then(ok),
 );
 
-await server.connect(new StdioServerTransport());
+let shuttingDown = false;
+
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    await server.close();
+  } catch {}
+  try {
+    await bridge?.close();
+  } catch {}
+  setTimeout(() => process.exit(0), 50);
+}
+
+// StdioServerTransport does not watch stdin for EOF. Without these handlers the
+// process can outlive its MCP client and keep the loopback port occupied.
+process.stdin.on('end', shutdown);
+process.stdin.on('close', shutdown);
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+const transport = new StdioServerTransport();
+transport.onclose = shutdown;
+await server.connect(transport);

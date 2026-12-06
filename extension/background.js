@@ -34,6 +34,7 @@ const REQ_HEADER_ALLOW = new Set([
 const RESP_HEADER_ALLOW = new Set(['content-type', 'content-length', 'location', 'cache-control', 'server']);
 
 let ws = null;
+let connecting = false;
 let connectTimer = null;
 let reconnectDelay = 2000;
 let daemonUrl = DEFAULT_DAEMON_URL;
@@ -643,53 +644,61 @@ function ingestHookNet(tabId, event) {
 // ───────────────────────────── websocket ─────────────────────────────
 
 async function connect() {
+  if (connecting) return;
   if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
-  await configReady;
+  connecting = true;
   try {
-    ws = new WebSocket(daemonUrl);
-  } catch {
-    scheduleReconnect();
-    return;
-  }
-  ws.onopen = () => {
-    reconnectDelay = 2000;
-    ws.send(JSON.stringify({ type: 'hello', version: chrome.runtime.getManifest().version }));
-  };
-  ws.onmessage = async (event) => {
-    let msg;
+    await configReady;
+    let socket;
     try {
-      msg = JSON.parse(event.data);
+      socket = new WebSocket(daemonUrl);
     } catch {
+      scheduleReconnect();
       return;
     }
-    if (msg.type === 'ping') {
+    ws = socket;
+    socket.onopen = () => {
+      reconnectDelay = 2000;
+      socket.send(JSON.stringify({ type: 'hello', version: chrome.runtime.getManifest().version }));
+    };
+    socket.onmessage = async (event) => {
+      let msg;
       try {
-        ws.send(JSON.stringify({ type: 'pong' }));
-      } catch {}
-      return;
-    }
-    if (!msg.id) return;
-    try {
-      await stateReady;
-      const data = await handleCommand(msg);
-      ws.send(JSON.stringify({ id: msg.id, ok: true, data: data ?? null }));
-    } catch (error) {
-      ws.send(
-        JSON.stringify({
-          id: msg.id,
-          ok: false,
-          error: String(error?.message || error),
-          errorCode: error?.code || 'COMMAND_FAILED',
-          errorHint: error?.hint,
-        }),
-      );
-    }
-  };
-  ws.onclose = () => {
-    ws = null;
-    scheduleReconnect();
-  };
-  ws.onerror = () => {};
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (msg.type === 'ping') {
+        try {
+          socket.send(JSON.stringify({ type: 'pong' }));
+        } catch {}
+        return;
+      }
+      if (!msg.id) return;
+      try {
+        await stateReady;
+        const data = await handleCommand(msg);
+        socket.send(JSON.stringify({ id: msg.id, ok: true, data: data ?? null }));
+      } catch (error) {
+        socket.send(
+          JSON.stringify({
+            id: msg.id,
+            ok: false,
+            error: String(error?.message || error),
+            errorCode: error?.code || 'COMMAND_FAILED',
+            errorHint: error?.hint,
+          }),
+        );
+      }
+    };
+    socket.onclose = () => {
+      if (ws === socket) ws = null;
+      scheduleReconnect();
+    };
+    socket.onerror = () => {};
+  } finally {
+    connecting = false;
+  }
 }
 
 function scheduleReconnect() {

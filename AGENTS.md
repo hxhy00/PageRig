@@ -3,38 +3,49 @@
 ## Repository map
 
 - `extension/`: Manifest V3 extension, page hooks, and popup.
-- `daemon/server.mjs`: loopback HTTP/daemon and extension WebSocket endpoint.
-- `lib/client.mjs`: HTTP client shared by CLI and MCP.
-- `cli.mjs`: JSON command-line interface.
-- `mcp-server.mjs`: stdio MCP adapter.
-- `test/e2e.mjs`: real daemon, extension, and Chrome integration test.
-- `.github/workflows/`: `ci.yml` (syntax + manifest + e2e on Chrome for Testing) and `release.yml` (zip the extension on a `v*` tag).
+- `lib/bridge.mjs`: loopback WebSocket bridge and in-process command dispatch.
+- `mcp-server.mjs`: stdio MCP server; the only public entrypoint.
+- `test/e2e.mjs`: real MCP server, extension, and Chrome integration test.
+- `.github/workflows/`: `ci.yml` (check + source/binary e2e) and `release.yml` (extension zip, 5-platform binaries, npm, GitHub Release, MCP Registry on a `v*` tag).
 
 ## Common commands
 
 ```bash
 node --check <file>
-node cli.mjs health          # spawns the daemon on demand
-node cli.mjs daemon status   # process lifecycle, not browser state
+node mcp-server.mjs          # stdio MCP server; normally launched by an MCP client
 npm test
+npm run build                # optional single binary via Bun
+BB_BINARY=dist/pagerig npm test  # run the e2e suite against the binary
 ```
 
 Use `CHROME_PATH` to point `npm test` at Chrome for Testing. The test starts an
-isolated fixture server and daemon on private ports.
+isolated fixture server, one MCP server, and Chrome on private ports.
 
 ## Conventions
 
-- Pure ESM; no build step and no new runtime dependencies.
+- Pure ESM; no build step is required to run from source. The Bun build is an
+  optional single-file binary.
 - JavaScript uses two-space indentation, single quotes, and semicolons.
 - Code comments are English; extension popup UI text is Chinese.
-- Preserve existing daemon action names and result fields for compatibility.
+- Preserve existing bridge action names and result fields for compatibility.
+- The bridge is loopback-only. The only network surface is the extension
+  WebSocket on `BB_PORT`; do not add an HTTP command endpoint.
+- MCP stdout is the protocol channel. All logs must go to stderr; never use
+  `console.log` in `mcp-server.mjs` or `lib/bridge.mjs`.
+- The MCP server owns the bridge lifecycle. Close the bridge on stdin EOF and
+  on SIGINT/SIGTERM so the port is released.
+- Only one MCP server may own `BB_PORT`; a second instance must report
+  `PORT_IN_USE` instead of proxying or stealing the port.
 - After editing files in `extension/`, reload the unpacked extension manually.
-- Keep daemon access loopback-only and preserve the `x-bridge` header contract.
-- Clients autostart the daemon (`lib/daemonctl.mjs`); keep `npm test` on `BB_NO_AUTOSTART=1` so the test owns its own instance.
-- Do not commit generated test artifacts or fixture/profile state.
+- Do not commit generated test artifacts, `dist/`, or fixture/profile state.
 
 ## Before submitting
 
 1. Run `node --check` on every changed `.js`/`.mjs` file.
 2. Run `npm test` when browser-facing behavior changes.
-3. Review `git diff` for unrelated churn and secret material.
+3. Run `npm run build` and `BB_BINARY=dist/pagerig npm test` when the binary
+   entry or bridge lifecycle changes.
+4. Run `npm run version:check` and `npm pack --dry-run` when packaging metadata
+   changes.
+5. Review `git diff` for unrelated churn and secret material. Never commit
+   `NPM_TOKEN` or any other credential.

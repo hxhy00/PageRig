@@ -1,15 +1,15 @@
 /**
  * End-to-end test.
  *
- * Boots a fixture page, the daemon, and a throwaway Chrome profile with the
- * extension loaded, then drives the whole chain through the public HTTP API.
+ * Boots a fixture page, one MCP server (which owns the loopback bridge), and a
+ * throwaway Chrome profile with the extension loaded. Every browser action goes
+ * through the MCP tools; there is no separate daemon or CLI.
  *
  *   node test/e2e.mjs            # headless
  *   BB_HEADFUL=1 node test/e2e.mjs
  */
 import { createServer } from 'node:http';
-import { spawn, execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import { rm, mkdir, readdir, cp, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,6 @@ import path from 'node:path';
 import os from 'node:os';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { call, health } from '../lib/client.mjs';
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const EXTENSION_DIR = path.join(ROOT, 'extension');
@@ -56,9 +55,9 @@ async function resolveChrome() {
   return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 }
 const FIXTURE_PORT = 18080;
-// Use a private daemon port so a developer's own running daemon (default 17321)
+// Use a private bridge port so a developer's own running server (default 17321)
 // never receives the test traffic.
-const TEST_DAEMON_PORT = 17399;
+const TEST_BRIDGE_PORT = 17399;
 const EXT_TEST_DIR = '/tmp/bb-e2e-extension';
 const PROFILE_DIR = '/tmp/bb-e2e-profile';
 const HEADFUL = process.env.BB_HEADFUL === '1';
@@ -109,6 +108,7 @@ const fixtureServer = createServer((req, res) => {
 });
 
 const children = [];
+let mcpClient = null;
 let failures = 0;
 let checks = 0;
 
@@ -138,46 +138,84 @@ function spawnChild(label, command, args, options = {}) {
   return child;
 }
 
-async function waitForExtension(timeoutMs = 30000) {
+function parseToolResult(result) {
+  const text = result.content?.find((item) => item.type === 'text')?.text;
+  return text ? JSON.parse(text) : null;
+}
+
+async function callTool(client, name, args = {}) {
+  const result = await client.callTool({ name, arguments: args });
+  if (result.isError) {
+    const text = result.content?.find((item) => item.type === 'text')?.text || 'tool_error';
+    throw new Error(`${name}: ${text}`);
+  }
+  return parseToolResult(result);
+}
+
+function callToolRaw(client, name, args = {}) {
+  return client.callTool({ name, arguments: args });
+}
+
+function imageLength(result) {
+  return result.content?.find((item) => item.type === 'image')?.data?.length || 0;
+}
+
+async function waitForExtension(client, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
     try {
-      const status = await health();
-      if (status.extension) return status;
+      const status = await callTool(client, 'browser_status', {});
+      if (status.startupError) {
+        throw new Error(`${status.startupError.code}: ${status.startupError.message}`);
+      }
+      if (status.connected) return status;
     } catch (error) {
       lastError = error;
+      if (String(error.message).includes('PORT_IN_USE')) throw error;
     }
     await sleep(500);
   }
   throw new Error(`extension did not connect: ${lastError?.message || 'timeout'}`);
 }
 
+function mcpTransport() {
+  // BB_BINARY=dist/pagerig runs the same suite against the compiled binary.
+  const binary = process.env.BB_BINARY ? path.resolve(ROOT, process.env.BB_BINARY) : null;
+  const transport = new StdioClientTransport({
+    command: binary || process.execPath,
+    args: binary ? [] : [path.join(ROOT, 'mcp-server.mjs')],
+    cwd: ROOT,
+    env: { ...process.env, BB_PORT: String(TEST_BRIDGE_PORT) },
+    stderr: 'pipe',
+  });
+  transport.stderr?.on('data', (data) => {
+    if (process.env.BB_DEBUG) process.stderr.write(`[mcp] ${data}`);
+  });
+  return transport;
+}
+
 async function main() {
   await rm(PROFILE_DIR, { recursive: true, force: true });
   await mkdir(PROFILE_DIR, { recursive: true });
 
-  // Patch a copy of the extension so it talks to the test daemon port instead
-  // of the developer's long-running daemon.
+  // Patch a copy of the extension so it talks to the test bridge port instead
+  // of the developer's long-running server.
   await rm(EXT_TEST_DIR, { recursive: true, force: true });
   await cp(EXTENSION_DIR, EXT_TEST_DIR, { recursive: true });
   const backgroundPath = path.join(EXT_TEST_DIR, 'background.js');
   const background = await readFile(backgroundPath, 'utf8');
   await writeFile(
     backgroundPath,
-    background.replaceAll('ws://127.0.0.1:17321/ext', `ws://127.0.0.1:${TEST_DAEMON_PORT}/ext`),
+    background.replaceAll('ws://127.0.0.1:17321/ext', `ws://127.0.0.1:${TEST_BRIDGE_PORT}/ext`),
   );
 
   await new Promise((resolve) => fixtureServer.listen(FIXTURE_PORT, '127.0.0.1', resolve));
   console.log(`[e2e] fixture on http://127.0.0.1:${FIXTURE_PORT}`);
 
-  spawnChild('daemon', process.execPath, [path.join(ROOT, 'daemon/server.mjs')], {
-    env: { ...process.env, BB_PORT: String(TEST_DAEMON_PORT) },
-  });
-  await sleep(600);
-  process.env.BB_PORT = String(TEST_DAEMON_PORT);
-  // The test owns its daemon; autostart would race it on the same port.
-  process.env.BB_NO_AUTOSTART = '1';
+  mcpClient = new Client({ name: 'e2e', version: '1.0.0' });
+  await mcpClient.connect(mcpTransport());
+  console.log('[e2e] MCP server connected');
 
   const chromeArgs = [
     `--user-data-dir=${PROFILE_DIR}`,
@@ -197,17 +235,17 @@ async function main() {
   spawnChild('chrome', chromeBinary, chromeArgs);
   console.log(`[e2e] chrome started (${HEADFUL ? 'headful' : 'headless'})`);
 
-  const status = await waitForExtension();
+  const status = await waitForExtension(mcpClient);
   console.log(`[e2e] extension connected v${status.extensionVersion}`);
 
   const base = `http://127.0.0.1:${FIXTURE_PORT}/`;
 
   // 1. navigation
-  const nav = await call('navigate', { url: base });
+  const nav = await callTool(mcpClient, 'browser_navigate', { url: base });
   check('navigate', nav.url.startsWith(base), nav);
 
   // 2. snapshot
-  const snap = await call('snapshot');
+  const snap = await callTool(mcpClient, 'browser_snapshot');
   const button = snap.elements.find((el) => (el.text || '').includes('提交'));
   const input = snap.elements.find((el) => el.tag === 'input');
   check('snapshot: title', snap.title === 'PageRig Fixture', snap.title);
@@ -220,161 +258,146 @@ async function main() {
   );
 
   // 3. eval in MAIN world
-  const testVar = await call('eval', { code: 'window.__TESTVAR' });
+  const testVar = await callTool(mcpClient, 'browser_eval', { code: 'window.__TESTVAR' });
   check('eval: page global', testVar.value === 'ok', testVar);
 
   // 4. network capture (headers from webRequest, body from Response hook).
-  // Fire the request after the extension is connected so the assertion does
-  // not race the service worker's startup.
-  const probe = await call('eval', {
+  const probe = await callTool(mcpClient, 'browser_eval', {
     code: "fetch('/api/echo?probe=1').then((r) => r.json()).then((d) => d.pong)",
   });
   check('eval: async fetch', probe.value === true, probe);
   await sleep(300);
-  const net = await call('network', { filter: '/api/echo' });
+  const net = await callTool(mcpClient, 'browser_network', { filter: '/api/echo' });
   const echo = net.entries.find((entry) => entry.url.includes('/api/echo'));
   check('network: request captured', Boolean(echo), net.entries.slice(-3));
   check('network: body captured', Boolean(echo?.respBody?.includes('pong')), echo?.respBody);
   check('network: cursor', typeof net.cursor === 'number' && net.cursor > 0, net.cursor);
 
-  const netAgain = await call('network', { cursor: net.cursor });
+  const netAgain = await callTool(mcpClient, 'browser_network', { cursor: net.cursor });
   check('network: cursor is incremental', netAgain.count === 0, netAgain.count);
 
   // 5. console capture
-  const con = await call('console', { filter: 'hello from page' });
+  const con = await callTool(mcpClient, 'browser_console', { filter: 'hello from page' });
   check('console: page log', con.entries.some((entry) => entry.text.includes('hello from page')), con.entries);
 
   // hover
-  const hovered = await call('hover', { selector: '#hoverbox' });
+  const hovered = await callTool(mcpClient, 'browser_hover', { selector: '#hoverbox' });
   check('hover: via cdp', hovered.method === 'cdp', hovered);
   await sleep(300);
-  const hoverText = await call('eval', { code: "document.querySelector('#status').textContent" });
+  const hoverText = await callTool(mcpClient, 'browser_eval', {
+    code: "document.querySelector('#status').textContent",
+  });
   check('hover: status changed', hoverText.value === 'hovered', hoverText);
 
   // scroll
-  const scrolled = await call('scroll', { to: 'bottom' });
+  const scrolled = await callTool(mcpClient, 'browser_scroll', { to: 'bottom' });
   check('scroll: tall page bottom', scrolled.scrollY > 0, scrolled);
-  const scrollValue = await call('eval', { code: 'window.scrollY' });
+  const scrollValue = await callTool(mcpClient, 'browser_eval', { code: 'window.scrollY' });
   check('scroll: viewport moved', scrollValue.value > 0, scrollValue);
 
   // select and checkbox
-  const selected = await call('select', { selector: '#pick', value: 'b' });
+  const selected = await callTool(mcpClient, 'browser_select', { selector: '#pick', value: 'b' });
   check('select: option applied', selected.selected === 'b', selected);
-  const selectedValue = await call('eval', { code: "document.querySelector('#pick').value" });
+  const selectedValue = await callTool(mcpClient, 'browser_eval', {
+    code: "document.querySelector('#pick').value",
+  });
   check('select: DOM value', selectedValue.value === 'b', selectedValue);
-  const checked = await call('check', { selector: '#agree' });
+  const checked = await callTool(mcpClient, 'browser_check', { selector: '#agree' });
   check('check: checkbox checked', checked.after === true, checked);
-  const checkedValue = await call('eval', { code: "document.querySelector('#agree').checked" });
+  const checkedValue = await callTool(mcpClient, 'browser_eval', {
+    code: "document.querySelector('#agree').checked",
+  });
   check('check: DOM state', checkedValue.value === true, checkedValue);
 
   // text and DOM extraction
-  const text = await call('text', { selector: '#status' });
+  const text = await callTool(mcpClient, 'browser_text', { selector: '#status' });
   check('text: element text', text.text.length > 0, text);
-  const dom = await call('dom', { selector: '#name' });
+  const dom = await callTool(mcpClient, 'browser_dom', { selector: '#name' });
   check('dom: outer html', dom.html.includes('id="name"'), dom);
 
   // 6. real click through CDP
-  const clicked = await call('click', { ref: button.ref });
+  const clicked = await callTool(mcpClient, 'browser_click', { ref: button.ref });
   check('click: via cdp', clicked.method === 'cdp', clicked);
-  const clicks = await call('eval', { code: 'window.__CLICKS' });
+  const clicks = await callTool(mcpClient, 'browser_eval', { code: 'window.__CLICKS' });
   check('click: page handler ran', clicks.value === 1, clicks);
 
   // 7. type into an input
-  const typed = await call('type', { ref: input.ref, text: 'abc' });
+  const typed = await callTool(mcpClient, 'browser_type', { ref: input.ref, text: 'abc' });
   check('type: via cdp', typed.method === 'cdp', typed);
-  const value = await call('eval', { code: "document.querySelector('#name').value" });
+  const value = await callTool(mcpClient, 'browser_eval', {
+    code: "document.querySelector('#name').value",
+  });
   check('type: value applied', value.value === 'abc', value);
 
   // long text takes the CDP bulk-insert path and stays fast in tests.
-  const bulkTyped = await call('type', { ref: input.ref, text: 'x'.repeat(200) });
+  const bulkTyped = await callTool(mcpClient, 'browser_type', { ref: input.ref, text: 'x'.repeat(200) });
   check('type: bulk path', bulkTyped.mode === 'bulk' && bulkTyped.length === 200, bulkTyped);
-  const bulkValue = await call('eval', { code: "document.querySelector('#name').value" });
+  const bulkValue = await callTool(mcpClient, 'browser_eval', {
+    code: "document.querySelector('#name').value",
+  });
   check('type: bulk length', bulkValue.value.length === 200, bulkValue.value.length);
 
   // 8. wait
-  const waited = await call('wait', { kind: 'text', value: '已提交', timeoutMs: 5000 });
+  const waited = await callTool(mcpClient, 'browser_wait', {
+    kind: 'text',
+    value: '已提交',
+    timeoutMs: 5000,
+  });
   check('wait: text', waited.matched === true, waited);
 
   // 9. screenshot
-  const shot = await call('screenshot', {});
-  check('screenshot: base64 png', typeof shot.data === 'string' && shot.data.length > 1000, shot.data?.length);
+  const shot = await callToolRaw(mcpClient, 'browser_screenshot', {});
+  check('screenshot: base64 png', imageLength(shot) > 1000, shot.content?.[0]?.text);
 
-  const full = await call('screenshot', { fullPage: true }).catch((error) => ({ error: String(error.message) }));
-  check('screenshot: full page', typeof full.data === 'string' && full.data.length > 1000, full.error || full.data?.length);
+  const full = await callToolRaw(mcpClient, 'browser_screenshot', { fullPage: true });
+  check('screenshot: full page', imageLength(full) > 1000, full.content?.[0]?.text);
 
   // 10. tabs
-  const tabs = await call('tabs', { op: 'list' });
+  const tabs = await callTool(mcpClient, 'browser_tabs', { op: 'list' });
   check('tabs: list', Array.isArray(tabs) && tabs.length >= 1, tabs.length);
 
   // network clear
-  const netBefore = await call('network', {});
-  const netClear = await call('network', { clear: true });
+  const netBefore = await callTool(mcpClient, 'browser_network', {});
+  const netClear = await callTool(mcpClient, 'browser_network', { clear: true });
   check('network: cleared', netClear.cleared > 0, netClear);
-  const netAfter = await call('network', {});
-  check('network: capture empty', netAfter.count < netBefore.count, { before: netBefore.count, after: netAfter.count });
+  const netAfter = await callTool(mcpClient, 'browser_network', {});
+  check('network: capture empty', netAfter.count < netBefore.count, {
+    before: netBefore.count,
+    after: netAfter.count,
+  });
 
   // history (status reports the bound tab, so bind explicitly first)
-  await call('bind');
-  await call('navigate', { url: `${base}second` });
-  await call('history', { op: 'back' });
-  const historyTab = await call('status');
+  await callTool(mcpClient, 'browser_bind');
+  await callTool(mcpClient, 'browser_navigate', { url: `${base}second` });
+  await callTool(mcpClient, 'browser_history', { op: 'back' });
+  const historyTab = await callTool(mcpClient, 'browser_status');
   check('history: back to fixture', historyTab.tab.url === base, historyTab.tab);
 
-  // 11. CLI surface
-  const cliRun = await promisify(execFile)(
-    process.execPath,
-    [path.join(ROOT, 'cli.mjs'), 'eval', 'window.__TESTVAR'],
-    { cwd: ROOT, env: { ...process.env, BB_PORT: String(TEST_DAEMON_PORT) } },
-  );
-  const cliPayload = JSON.parse(cliRun.stdout);
-  check('cli: eval', cliPayload.value === 'ok', cliRun.stdout.slice(0, 200));
+  // 11. MCP surface: tools, snapshot, network, text.
+  const tools = await mcpClient.listTools();
+  check('mcp: tools listed', tools.tools.length >= 21, tools.tools.map((tool) => tool.name));
 
-  const runCli = async (...args) => {
-    const out = await promisify(execFile)(process.execPath, [path.join(ROOT, 'cli.mjs'), ...args], {
-      cwd: ROOT,
-      env: { ...process.env, BB_PORT: String(TEST_DAEMON_PORT) },
-    });
-    return JSON.parse(out.stdout);
-  };
-  const cliText = await runCli('text', '--selector', '#status');
-  check('cli: text', typeof cliText.text === 'string', cliText.text);
-  // Positional target: `rN` is a ref, anything else is a CSS selector.
-  const cliDom = await runCli('dom', '#status');
-  check('cli: dom positional selector', cliDom.html.includes('id="status"'), cliDom.html);
-  const cliCheck = await runCli('check', '#agree', '--off');
-  check('cli: check --off', cliCheck.after === false, cliCheck);
+  const snapPayload = await callTool(mcpClient, 'browser_snapshot');
+  check('mcp: snapshot tool', snapPayload.title === 'PageRig Fixture', snapPayload.title);
 
-  // 12. MCP surface (stdio) on the same running browser. The capture buffer was
-  // cleared above, so fire a fresh probe request for the network tool.
-  await call('eval', { code: "fetch('/api/echo?mcp=1').then((r) => r.json()).then((d) => d.pong)" });
-  await sleep(300);
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [path.join(ROOT, 'mcp-server.mjs')],
-    env: { ...process.env },
+  await callTool(mcpClient, 'browser_eval', {
+    code: "fetch('/api/echo?mcp=1').then((r) => r.json()).then((d) => d.pong)",
   });
-  const client = new Client({ name: 'e2e', version: '1.0.0' });
+  await sleep(300);
+  const netPayload = await callTool(mcpClient, 'browser_network', { filter: '/api/echo' });
+  check('mcp: network tool', netPayload.count > 0, netPayload.count);
+
+  const textPayload = await callTool(mcpClient, 'browser_text', { selector: '#status' });
+  check('mcp: text tool', textPayload.text.length > 0, textPayload);
+
+  // 12. Single instance: a second MCP server must report PORT_IN_USE.
+  const secondClient = new Client({ name: 'e2e-second', version: '1.0.0' });
   try {
-    await client.connect(transport);
-    const tools = await client.listTools();
-    check('mcp: tools listed', tools.tools.length >= 21, tools.tools.map((tool) => tool.name));
-    const snapResult = await client.callTool({ name: 'browser_snapshot', arguments: {} });
-    const snapPayload = JSON.parse(snapResult.content[0].text);
-    check('mcp: snapshot tool', snapPayload.title === 'PageRig Fixture', snapPayload.title);
-    const netResult = await client.callTool({
-      name: 'browser_network',
-      arguments: { filter: '/api/echo' },
-    });
-    const netPayload = JSON.parse(netResult.content[0].text);
-    check('mcp: network tool', netPayload.count > 0, netPayload.count);
-    const textResult = await client.callTool({
-      name: 'browser_text',
-      arguments: { selector: '#status' },
-    });
-    const textPayload = JSON.parse(textResult.content[0].text);
-    check('mcp: text tool', textPayload.text.length > 0, textPayload);
+    await secondClient.connect(mcpTransport());
+    const conflict = await callTool(secondClient, 'browser_status', {});
+    check('bridge: single instance reports PORT_IN_USE', conflict.startupError?.code === 'PORT_IN_USE', conflict);
   } finally {
-    await client.close().catch(() => {});
+    await secondClient.close().catch(() => {});
   }
 }
 
@@ -384,6 +407,7 @@ main()
     console.error(`[e2e] fatal: ${error?.stack || error}`);
   })
   .finally(async () => {
+    await mcpClient?.close().catch(() => {});
     for (const { child } of children) {
       try {
         child.kill('SIGKILL');
