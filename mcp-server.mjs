@@ -143,13 +143,14 @@ tool(
   },
   async () => {
     const local = bridge
-      ? bridge.status()
+      ? await bridge.status()
       : {
           connected: false,
           everConnected: false,
           extensionVersion: null,
           host: null,
           port,
+          role: 'none',
           pending: 0,
           uptimeMs: 0,
         };

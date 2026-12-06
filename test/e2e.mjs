@@ -390,12 +390,14 @@ async function main() {
   const textPayload = await callTool(mcpClient, 'browser_text', { selector: '#status' });
   check('mcp: text tool', textPayload.text.length > 0, textPayload);
 
-  // 12. Single instance: a second MCP server must report PORT_IN_USE.
+  // 12. Shared bridge: a second MCP server joins as a follower.
   const secondClient = new Client({ name: 'e2e-second', version: '1.0.0' });
   try {
     await secondClient.connect(mcpTransport());
-    const conflict = await callTool(secondClient, 'browser_status', {});
-    check('bridge: single instance reports PORT_IN_USE', conflict.startupError?.code === 'PORT_IN_USE', conflict);
+    const secondStatus = await callTool(secondClient, 'browser_status', {});
+    check('bridge: second instance joins leader', secondStatus.role === 'follower', secondStatus);
+    const proxied = await callTool(secondClient, 'browser_text', { selector: '#status' });
+    check('bridge: follower proxies commands', proxied.text.length > 0, proxied);
   } finally {
     await secondClient.close().catch(() => {});
   }

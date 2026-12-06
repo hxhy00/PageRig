@@ -269,18 +269,35 @@ args = ["-y", "pagerig"]
 bridge 只绑定回环地址。扩展 popup 支持填写 `host:port` 或
 `ws://host:port/ext`，保存后会立即重连。
 
-## 单实例与端口冲突
+## 多进程与共享 bridge
 
-同一时间只能有一个 PageRig MCP server 占用 `BB_PORT`。
+OpenCode 2 会为每个已加载目录启动一个 MCP 进程，所以同一个客户端可能同时有多个
+PageRig MCP 进程。PageRig 用一个共享 bridge 处理这种情况：
 
-- 第二个 MCP server 不会抢占端口，也不会代理到第一个；
-- 它的 `browser_status` 会返回 `startupError.code = "PORT_IN_USE"`；
-- 其它工具会返回同样的结构化错误。
+- 第一个进程成为 **leader**，绑定 `BB_PORT`，扩展连到它；
+- 后续进程自动成为 **follower**，通过本地 `/proxy` 把工具调用转发给 leader；
+- `browser_status` 返回 `role: "leader"` 或 `"follower"`；
+- leader 退出时，follower 会自动尝试接管端口，扩展随后重连；
+- 只有在端口被占用且无法连接已有 bridge 时，才返回 `PORT_IN_USE`。
 
-解决办法：
+如果确实遇到无法加入的端口冲突，可以关闭占用端口的进程，或给新实例设置不同的
+`BB_PORT` 并同步修改扩展 popup 地址。
 
-1. 关闭已经占用端口的 agent 会话；或
-2. 给新实例设置不同的 `BB_PORT`，并把扩展 popup 的服务地址改成同一个端口。
+## 资源上限
+
+为了避免长时间运行时占满内存，PageRig 对捕获数据做了硬限制：
+
+| 项目 | 上限 |
+| --- | --- |
+| 网络条目 | 200 条 |
+| 网络响应体总量 | 4 MB |
+| 单个响应体 | 256 KB |
+| console 条目 | 300 条 |
+| 页面启动阶段待发送 hook 缓冲 | 50 条 / 4 MB |
+| 整页截图 | 25 MP（超出会拒绝，建议视口截图） |
+
+超过上限的数据会被截断或丢弃，避免扩展和页面进程因内存压力崩溃。需要完整响应体时，
+建议缩小捕获范围（按 URL 或 method 过滤）后重新请求。
 
 ## 安全与权限
 

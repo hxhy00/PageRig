@@ -11,9 +11,10 @@
  */
 
 const DEFAULT_DAEMON_URL = 'ws://127.0.0.1:17321/ext';
-const MAX_NET_ENTRIES = 300;
-const NET_BYTE_BUDGET = 8 * 1024 * 1024;
-const MAX_CON_ENTRIES = 500;
+const MAX_NET_ENTRIES = 200;
+const NET_BYTE_BUDGET = 4 * 1024 * 1024;
+const MAX_CON_ENTRIES = 300;
+const MAX_HOOK_BODY = 262144;
 const SKIP_RESOURCE_TYPES = new Set(['image', 'font', 'stylesheet', 'media']);
 const REQ_HEADER_ALLOW = new Set([
   'accept',
@@ -425,11 +426,16 @@ chrome.webRequest.onBeforeRequest.addListener(
     if (!/^https?:/i.test(details.url)) return;
     if (SKIP_RESOURCE_TYPES.has(details.type)) return;
     let requestBody = null;
-    if (details.requestBody?.raw?.[0]?.bytes) {
-      try {
-        requestBody = new TextDecoder().decode(details.requestBody.raw[0].bytes).slice(0, 4096);
-      } catch {
-        requestBody = '[binary]';
+    const rawBytes = details.requestBody?.raw?.[0]?.bytes;
+    if (rawBytes) {
+      if (rawBytes.byteLength > 65536) {
+        requestBody = '[request body too large]';
+      } else {
+        try {
+          requestBody = new TextDecoder().decode(rawBytes).slice(0, 4096);
+        } catch {
+          requestBody = '[binary]';
+        }
       }
     } else if (details.requestBody?.formData) {
       try {
@@ -585,8 +591,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type !== 'BB_EVENT') return false;
   const tabId = sender.tab?.id ?? -1;
   const event = msg.event || {};
-  if (event.kind === 'net') ingestHookNet(tabId, event);
-  else if (event.kind === 'console') {
+  if (event.kind === 'net') {
+    if (typeof event.respBody === 'string' && event.respBody.length > MAX_HOOK_BODY) {
+      event.respBody = `${event.respBody.slice(0, MAX_HOOK_BODY)}…[cut]`;
+    }
+    ingestHookNet(tabId, event);
+  } else if (event.kind === 'console') {
     pushConsoleEntry({
       ts: event.ts || Date.now(),
       tabId,
@@ -822,26 +832,39 @@ function sendCdp(target, method, params, timeoutMs = 30000) {
   ]).finally(() => clearTimeout(timer));
 }
 
-async function withDebugger(tabId, fn) {
-  const target = { tabId };
-  let lastError;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      await chrome.debugger.detach(target).catch(() => {});
-      await chrome.debugger.attach(target, '1.3');
-      lastError = null;
-      break;
-    } catch (error) {
-      lastError = error;
-      await sleep(400);
+let debuggerChain = Promise.resolve();
+
+function withDebugger(tabId, fn) {
+  const run = async () => {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || !/^(https?|file):/i.test(tab.url || '')) {
+      throw new Error('cdp_unavailable_for_url');
     }
-  }
-  if (lastError) throw lastError;
-  try {
-    return await fn(target);
-  } finally {
-    await chrome.debugger.detach(target).catch(() => {});
-  }
+    const target = { tabId };
+    let lastError;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await chrome.debugger.detach(target).catch(() => {});
+        await chrome.debugger.attach(target, '1.3');
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error;
+        await sleep(400);
+      }
+    }
+    if (lastError) throw lastError;
+    try {
+      return await fn(target);
+    } finally {
+      await chrome.debugger.detach(target).catch(() => {});
+    }
+  };
+  // Serialize CDP attach/detach. Concurrent commands on one worker can detach
+  // each other's debugger session and destabilize the browser.
+  const result = debuggerChain.then(run, run);
+  debuggerChain = result.catch(() => {});
+  return result;
 }
 
 // Hosts that actively detect a chrome.debugger (CDP) attach and break/crash on
@@ -1340,6 +1363,15 @@ async function cmdScreenshot(params) {
     }
     const data = await withDebugger(tab.id, async (target) => {
       await sendCdp(target, 'Page.enable');
+      const metrics = await sendCdp(target, 'Page.getLayoutMetrics');
+      const size = metrics.cssContentSize || metrics.contentSize || {};
+      const pixels = Number(size.width || 0) * Number(size.height || 0);
+      if (pixels > 25000000) {
+        const error = new Error('page_too_large_for_full_page_screenshot');
+        error.code = 'PAGE_TOO_LARGE';
+        error.hint = '页面过大，整页截图可能耗尽内存；请改用视口截图或分段截图。';
+        throw error;
+      }
       const result = await sendCdp(target, 'Page.captureScreenshot', {
         format: 'png',
         captureBeyondViewport: true,

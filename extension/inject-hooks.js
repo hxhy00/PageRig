@@ -78,25 +78,43 @@
   try { Object.defineProperty(window, INSTALLED, { value: true, enumerable: false, configurable: false }); } catch {}
 
   // ───────────────────────── shared plumbing ─────────────────────────
-  const BODY_LIMIT = 1048576;
+  // Keep early-capture memory bounded. The content script runs at
+  // document_idle, so fetches made during startup can otherwise queue a lot of
+  // response bodies before the first READY message.
+  const BODY_LIMIT = 262144;
   const ARG_LIMIT = 600;
+  const PENDING_EVENT_LIMIT = 50;
+  const PENDING_BYTE_LIMIT = 4 * 1024 * 1024;
   const pending = [];
+  let pendingBytes = 0;
   let ready = false;
+
+  function payloadSize(payload) {
+    return (payload.respBody ? payload.respBody.length : 0) + (payload.text ? payload.text.length : 0);
+  }
 
   function emit(payload) {
     payload.ts = Date.now();
     if (ready) {
       try { window.postMessage({ source: 'bb:page', ...payload }, '*'); } catch {}
-    } else if (pending.length < 200) {
-      pending.push(payload);
+      return;
     }
+    if (pending.length >= PENDING_EVENT_LIMIT || pendingBytes + payloadSize(payload) > PENDING_BYTE_LIMIT) {
+      if (payload.kind !== 'net') return;
+      payload.respBody = '[dropped: capture buffer full]';
+    }
+    pending.push(payload);
+    pendingBytes += payloadSize(payload);
   }
 
   function flush() {
     ready = true;
     while (pending.length) {
-      try { window.postMessage({ source: 'bb:page', ...pending.shift() }, '*'); } catch {}
+      const payload = pending.shift();
+      pendingBytes -= payloadSize(payload);
+      try { window.postMessage({ source: 'bb:page', ...payload }, '*'); } catch {}
     }
+    pendingBytes = 0;
   }
 
   window.addEventListener('message', (event) => {
@@ -114,10 +132,22 @@
   function httpOnly(url) { return /^https?:/i.test(url); }
 
   // ───────────────────────── network: fetch body ─────────────────────────
+  function isTextResponse(contentType) {
+    const type = String(contentType || '').toLowerCase();
+    return (
+      type.includes('json') ||
+      type.includes('xml') ||
+      type.includes('javascript') ||
+      type.includes('x-www-form-urlencoded') ||
+      type.startsWith('text/')
+    );
+  }
+
   function reportResponse(res, body) {
     try {
       const url = res.url || '';
       if (!httpOnly(url)) return;
+      if (!isTextResponse(res.headers.get('content-type'))) return;
       emit({ kind: 'net', url, method: '?', status: res.status, respBody: cut(body), reqHeaders: {} });
     } catch {}
   }
@@ -158,6 +188,10 @@
     if (meta) {
       this.addEventListener('loadend', () => {
         if (!httpOnly(meta.url)) return;
+        if (this.responseType && this.responseType !== 'text') return;
+        let contentType = '';
+        try { contentType = this.getResponseHeader('content-type') || ''; } catch {}
+        if (contentType && !isTextResponse(contentType)) return;
         let body = '';
         try { body = this.responseText || ''; } catch { body = '[unreadable]'; }
         emit({ kind: 'net', url: meta.url, method: meta.method, status: this.status, respBody: cut(body), reqHeaders: meta.headers });

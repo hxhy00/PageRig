@@ -34,8 +34,12 @@ isolated fixture server, one MCP server, and Chrome on private ports.
   `console.log` in `mcp-server.mjs` or `lib/bridge.mjs`.
 - The MCP server owns the bridge lifecycle. Close the bridge on stdin EOF and
   on SIGINT/SIGTERM so the port is released.
-- Only one MCP server may own `BB_PORT`; a second instance must report
-  `PORT_IN_USE` instead of proxying or stealing the port.
+- The first MCP process is the bridge leader and owns `BB_PORT`; later
+  processes join as followers through the loopback `/proxy` endpoint. Only
+  report `PORT_IN_USE` when no leader can be reached.
+- Serialize `chrome.debugger` attach/detach across commands, and never attach
+  to `chrome://` or extension pages.
+- Keep capture buffers bounded; see the resource limits in README.
 - After editing files in `extension/`, reload the unpacked extension manually.
 - Do not commit generated test artifacts, `dist/`, or fixture/profile state.
 
